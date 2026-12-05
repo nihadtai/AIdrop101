@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import Any, Callable, Dict, List, Optional
 from google import genai
@@ -40,20 +41,34 @@ class MarketResearchAgent(BaseAgent):
 
     async def run(self, state: ECommerceState) -> Dict[str, Any]:
         logger.info("Starting Deep Market Research (Subagent)...")
-        product = state.get("selected_product", {})
+        product = state.get("selected_product") or {}
         product_name = product.get("name", "Bilinməyən Məhsul")
-        
-        # 1. Gather trend data using tools
+        search_query = (
+            product.get("sourcing_search_query")
+            or product.get("english_name")
+            or product_name
+        ).strip()
+
+        # 1. Gather trend data using tools in parallel (non-blocking, English global query)
         gathered_data = []
         if self.tools:
-            logger.info(f"Gathering real-world market data for '{product_name}'...")
-            for tool in self.tools:
+            logger.info(f"Gathering real-world market data for '{product_name}' (query='{search_query}')...")
+
+            async def _run_tool_async(t: Callable) -> Optional[str]:
+                t_name = getattr(t, "__name__", "tool")
                 try:
-                    res = tool(product_name)
-                    gathered_data.append(f"Data from {getattr(tool, '__name__', 'tool')}:\n{res}")
+                    res = await asyncio.to_thread(t, search_query)
+                    return f"Data from {t_name}:\n{res}"
                 except Exception as te:
-                    logger.warning(f"Tool execution note: {te}")
-                    
+                    logger.warning(f"Tool execution note ({t_name}): {te}")
+                    return None
+
+            tool_results = await asyncio.gather(
+                *[_run_tool_async(tool) for tool in self.tools],
+                return_exceptions=True,
+            )
+            gathered_data = [r for r in tool_results if isinstance(r, str) and r]
+
         market_context = "\n".join(gathered_data) if gathered_data else "No live data available. Rely on internal knowledge."
         
         prompt = f"""

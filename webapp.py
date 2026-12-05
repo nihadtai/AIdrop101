@@ -148,6 +148,7 @@ def _add_log(msg: str, level: str = "info"):
 class StartRequest(BaseModel):
     model: str = "gemini-3.5-flash-lite"
     category: str = "all"
+    target_country: str = "US"
     auto_approve: bool = False
     thread_id: str = "web_run_1"
     user_id: Optional[str] = "default_user"
@@ -2137,6 +2138,7 @@ SAAS_INTEGRATION_KEYS = [
     {"key": "ALIEXPRESS_APP_SECRET", "group": "sourcing", "label": "AliExpress Dropshipping App Secret", "secret": True},
     {"key": "ALIEXPRESS_ACCESS_TOKEN", "group": "sourcing", "label": "AliExpress OAuth Access Token", "secret": True},
     {"key": "CJ_API_KEY", "group": "sourcing", "label": "CJ Dropshipping API 2.0 Key", "secret": True},
+    {"key": "APIFY_TOKEN", "group": "sourcing", "label": "Apify API Token (Amazon Movers & Shakers)", "secret": True},
     {"key": "HYPERSKU_API_KEY", "group": "sourcing", "label": "HyperSKU / 3PL Agent API Key (1688 -> YunExpress)", "secret": True},
     {"key": "SOURCINBOX_WEBHOOK_URL", "group": "sourcing", "label": "3PL Agent Webhook URL (SourcinBox / Özəl 3PL)", "secret": False},
     {"key": "SHOPIFY_STORE_URL", "group": "shopify", "label": "Shopify Store Domain", "secret": False},
@@ -2369,7 +2371,6 @@ async def _radar_daily_scheduler_loop():
        to all active subscribers in data/radar/subscribers.json.
     """
     cat_idx = 0
-    last_amazon_scan_date = ""
     await asyncio.sleep(15)  # wait briefly after server boot
 
     while True:
@@ -2377,22 +2378,30 @@ async def _radar_daily_scheduler_loop():
             now = datetime.now()
             today_str = now.strftime("%Y-%m-%d")
 
-            # 1) Hourly background scan: if Amazon hasn't been scanned today, run Shopify + Amazon
-            #    ASYNCHRONOUSLY IN PARALLEL via cross_radar; otherwise drip-scan next Shopify category
-            #    and refresh the Unified Top 20 report + Cross-Platform Winning Matches.
+            # 1) Hourly background scan: the next category's Shopify stores AND its Amazon slug(s)
+            #    (bestsellers, new-releases, movers-and-shakers = ~3 polite requests) run in parallel,
+            #    then the Unified Top 20 report is rebuilt. Each category is refreshed ~2.4x per day.
+            #    amazon_tracker maps the dashboard category to valid Amazon slugs (home -> home-garden).
             cat = RADAR_CATEGORIES[cat_idx % len(RADAR_CATEGORIES)]
             cat_idx += 1
-            from tools.cross_radar import run_cross_radar_scan_async, build_unified_report
-            from tools.shopify_tracker import run_scan as run_shopify_scan
+            from tools.cross_radar import run_cross_radar_scan_async
 
-            if last_amazon_scan_date != today_str:
-                await run_cross_radar_scan_async(category=cat, top_n=20)
-                last_amazon_scan_date = today_str
-            else:
-                s_rep = await asyncio.to_thread(run_shopify_scan, category=cat, top_n=20)
-                amazon_file = PROJECT_ROOT / "data" / "radar" / "reports" / "amazon_latest.json"
-                a_rep = json.loads(amazon_file.read_text(encoding="utf-8")) if amazon_file.exists() else {}
-                await asyncio.to_thread(build_unified_report, s_rep, a_rep, 20)
+            await run_cross_radar_scan_async(category=cat, top_n=20)
+
+            # Product clusters over the radar history (local only, no API cost)
+            from tools.product_clusters import update_clusters
+            from tools.radar_history import prune as prune_radar_history
+            await asyncio.to_thread(update_clusters)
+            await asyncio.to_thread(prune_radar_history)
+
+            # Daily paid enrichment of this category's top candidates (scoring.scheduler, off by default)
+            try:
+                from tools.winning_score import enrich_category_if_due
+                with_margin = await asyncio.to_thread(enrich_category_if_due, cat)
+                if with_margin is not None:
+                    _add_log(f"📊 Radar zənginləşdirməsi ({cat}): {with_margin} namizəddə marja var.", "info")
+            except Exception as enrich_err:
+                logger.warning(f"Radar enrichment error ({cat}): {enrich_err}")
 
             # 2) Daily digest dispatch check (strictly 1x per day at/after 09:00)
             if now.hour >= 9:

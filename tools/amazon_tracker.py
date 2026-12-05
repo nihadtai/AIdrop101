@@ -42,17 +42,64 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from bs4 import BeautifulSoup
 
+from datetime import datetime, timedelta, timezone
+
+from tools import amazon_movers, radar_common, radar_history
 from tools.radar_common import (
     PoliteSession,
     RadarSignal,
     SnapshotStore,
     contains_any,
     load_radar_config,
+    parse_iso,
     utc_now_iso,
     write_report,
 )
 
 logger = logging.getLogger(__name__)
+
+# Dashboard category -> Amazon Best Sellers category slugs (/gp/<list>/<slug>).
+# Dashboard names such as "home" or "fitness" are not valid Amazon slugs.
+DASHBOARD_TO_AMAZON_SLUGS: Dict[str, List[str]] = {
+    "electronics": ["electronics"],
+    "tech": ["electronics"],
+    "home": ["home-garden"],
+    "beauty": ["beauty"],
+    "fashion": ["fashion"],
+    "kitchen": ["kitchen"],
+    "fitness": ["sporting-goods"],
+    "kids": ["toys-and-games"],
+    "pet": ["pet-supplies"],
+    "automotive": ["automotive"],
+    "car": ["automotive"],
+    "outdoor": ["sporting-goods"],
+}
+
+# Signals of categories not rescanned in a run are carried over in amazon_latest.json, but not forever.
+MERGED_SIGNAL_MAX_AGE_DAYS = 7
+
+
+def amazon_slugs_for(category: Optional[str]) -> Optional[List[str]]:
+    """
+    Map a dashboard category to Amazon slugs. Returns None for "all"/empty (= use the configured list).
+    A value that is already an Amazon slug (e.g. "home-garden") is passed through.
+    """
+    if not category:
+        return None
+    key = category.strip().lower()
+    if key in ("", "all"):
+        return None
+    if key in DASHBOARD_TO_AMAZON_SLUGS:
+        return list(DASHBOARD_TO_AMAZON_SLUGS[key])
+    return [key]
+
+
+def amazon_category_for_slug(slug: str) -> str:
+    """Reverse map: Amazon slug -> first dashboard category using it (or the slug itself)."""
+    for cat, slugs in DASHBOARD_TO_AMAZON_SLUGS.items():
+        if slug in slugs and cat not in ("tech", "car"):
+            return cat
+    return slug
 
 DEFAULTS: Dict[str, Any] = {
     "marketplace": "https://www.amazon.com",
@@ -65,7 +112,8 @@ DEFAULTS: Dict[str, Any] = {
         "automotive",
     ],
     "lists": ["bestsellers", "new-releases"],
-    "try_movers_and_shakers": True,
+    # Off by default: as of 2026-12 Amazon serves an empty Movers & Shakers list to anonymous clients.
+    "try_movers_and_shakers": False,
     "per_request_delay_s": 4.0,
     "max_requests_per_run": 20,
     "price_range": [8, 45],
@@ -95,6 +143,26 @@ def _parse_metadata_map(soup: BeautifulSoup) -> Dict[str, Dict[str, Any]]:
         except Exception:
             pass
     return meta_by_asin
+
+
+def _split_price(card: Any) -> Optional[float]:
+    """
+    Dollar price of "N offers from" cards, where the digits are split into ``a-price-whole`` and
+    ``a-price-fraction`` and no text node reads ``$149.95``.
+    """
+    box = card.select_one("span.a-price")
+    if box is None:
+        return None
+    symbol = box.select_one(".a-price-symbol")
+    whole = box.select_one(".a-price-whole")
+    fraction = box.select_one(".a-price-fraction")
+    if not (symbol and whole and fraction) or symbol.get_text(strip=True) != "$":
+        return None
+    digits = re.sub(r"\D", "", whole.get_text())
+    cents = fraction.get_text(strip=True)
+    if not digits or not re.fullmatch(r"\d{2}", cents):
+        return None
+    return float(f"{digits}.{cents}")
 
 
 def _parse_grid_card(card: Any, marketplace: str, meta_map: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -181,6 +249,8 @@ def _parse_grid_card(card: Any, marketplace: str, meta_map: Dict[str, Dict[str, 
             price = float(m_p.group(1).replace(",", ""))
         except ValueError:
             pass
+    if price is None:
+        price = _split_price(card)
 
     # 6. Explicit Mover % change (if present on page or metadataMap)
     pct_change: Optional[int] = None
@@ -234,6 +304,10 @@ def fetch_category_list(
             return out
         if "captcha" in html.lower() or "api-services-support@amazon.com" in html:
             out["error"] = "captcha_or_throttled — skipped"
+            return out
+        if "no movers and shakers available" in html.lower():
+            # Amazon renders an empty list with this notice for anonymous clients (seen 2026-12).
+            out["error"] = "list_not_served (Amazon returned an empty list notice)"
             return out
 
         soup = BeautifulSoup(html, "html.parser")
@@ -362,6 +436,32 @@ def _score_item(
 
 # ──────────────────────────── MAIN SCAN ──────────────────────────────────────
 
+def _carry_over_signals(rescanned_categories: set) -> List[Dict[str, Any]]:
+    """
+    Signals from the previous ``amazon_latest.json`` whose category was NOT rescanned in this run
+    and that are younger than ``MERGED_SIGNAL_MAX_AGE_DAYS``.
+    """
+    latest_path = radar_common.RADAR_DATA_DIR / "reports" / "amazon_latest.json"
+    if not latest_path.exists():
+        return []
+    try:
+        prev = json.loads(latest_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.debug(f"amazon_latest.json could not be read for merge: {e}")
+        return []
+    cutoff = datetime.now(timezone.utc) - timedelta(days=MERGED_SIGNAL_MAX_AGE_DAYS)
+    kept: List[Dict[str, Any]] = []
+    for s in prev.get("signals", []):
+        cat = (s.get("metrics") or {}).get("category")
+        if not cat or cat in rescanned_categories:
+            continue
+        detected = parse_iso(s.get("detected_at"))
+        if detected is None or detected < cutoff:
+            continue
+        kept.append(s)
+    return kept
+
+
 def run_scan(categories: Optional[List[str]] = None, top_n: int = 20) -> Dict[str, Any]:
     """
     Scan configured Amazon categories across Best Sellers & Hot New Releases,
@@ -369,7 +469,13 @@ def run_scan(categories: Optional[List[str]] = None, top_n: int = 20) -> Dict[st
     ``data/radar/reports/amazon_latest.json``.
     """
     cfg = {**DEFAULTS, **load_radar_config().get("amazon", {})}
-    categories = categories or cfg["categories"]
+    # Accept dashboard categories ("home", "fitness") as well as raw Amazon slugs.
+    mapped: List[str] = []
+    for c in categories or []:
+        for slug in amazon_slugs_for(c) or []:
+            if slug not in mapped:
+                mapped.append(slug)
+    categories = mapped or list(cfg["categories"])
     marketplace = cfg.get("marketplace", "https://www.amazon.com").rstrip("/")
     started = utc_now_iso()
 
@@ -379,12 +485,17 @@ def run_scan(categories: Optional[List[str]] = None, top_n: int = 20) -> Dict[st
     exclude_brands = cfg.get("exclude_brands", [])
     exclude_terms = cfg.get("exclude_terms", [])
     lists_to_scan = list(cfg.get("lists", ["bestsellers", "new-releases"]))
+    # Movers & Shakers comes from the Apify actor when a token is configured (cached, not scraped).
+    movers_via_apify = amazon_movers.is_available()
+    if (movers_via_apify or cfg.get("try_movers_and_shakers")) and "movers-and-shakers" not in lists_to_scan:
+        lists_to_scan.append("movers-and-shakers")
 
     max_reqs = int(cfg.get("max_requests_per_run", 20))
     reqs_done = 0
 
     signals_by_asin: Dict[str, RadarSignal] = {}
     page_errors: Dict[str, str] = {}
+    scanned_ok_cats: set = set()
     stats = {
         "categories_total": len(categories),
         "pages_fetched": 0,
@@ -396,22 +507,32 @@ def run_scan(categories: Optional[List[str]] = None, top_n: int = 20) -> Dict[st
 
     for cat in categories:
         for list_type in lists_to_scan:
-            if reqs_done >= max_reqs:
-                break
-            reqs_done += 1
-            stats["pages_fetched"] += 1
             key = f"{cat}__{list_type}"
-            res = fetch_category_list(cat, list_type, http, marketplace)
+            from_apify = movers_via_apify and list_type == amazon_movers.LIST_TYPE
+            if from_apify:
+                res = amazon_movers.get_movers(cat)  # has its own cache and budget limits
+            else:
+                if reqs_done >= max_reqs:
+                    continue
+                reqs_done += 1
+                res = fetch_category_list(cat, list_type, http, marketplace)
+            stats["pages_fetched"] += 1
             if not res["ok"]:
                 page_errors[key] = res["error"] or "unknown"
                 continue
 
             stats["pages_ok"] += 1
             stats["items_scanned"] += len(res["items"])
+            scanned_ok_cats.add(cat)
 
-            prev_snap = snapshots.load(key)
-            prev_items: Dict[str, Any] = (prev_snap or {}).get("items", {})
-            prev_exists = prev_snap is not None
+            if from_apify:
+                # amazon_movers owns this snapshot; it already holds the previous list.
+                prev_items: Dict[str, Any] = res["previous_items"] or {}
+                prev_exists = res["previous_items"] is not None
+            else:
+                prev_snap = snapshots.load(key)
+                prev_items = (prev_snap or {}).get("items", {})
+                prev_exists = prev_snap is not None
             if not prev_exists:
                 stats["first_run_pages"] += 1
 
@@ -441,6 +562,8 @@ def run_scan(categories: Optional[List[str]] = None, top_n: int = 20) -> Dict[st
                 if existing:
                     # Product appears in both Best Sellers AND New Releases -> extra boost!
                     existing.score += 15
+                    if list_type == amazon_movers.LIST_TYPE:
+                        existing.metrics["movers_rank"] = item.get("rank")
                     for r in reasons:
                         if r not in existing.reasons:
                             existing.reasons.append(r)
@@ -458,7 +581,11 @@ def run_scan(categories: Optional[List[str]] = None, top_n: int = 20) -> Dict[st
                         metrics={**metrics, "category": cat},
                     )
 
-            snapshots.save(key, {"fetched_at": utc_now_iso(), "items": new_snap_items})
+            observed_at = res["fetched_at"] if from_apify else utc_now_iso()
+            if not from_apify:
+                snapshots.save(key, {"fetched_at": observed_at, "items": new_snap_items})
+            # a cached Movers list keeps its fetched_at, so it is not recorded twice
+            radar_history.record_amazon_list(cat, list_type, res["items"], observed_at)
 
     min_score = int(cfg.get("min_score", 40))
     ranked = sorted(
@@ -466,14 +593,24 @@ def run_scan(categories: Optional[List[str]] = None, top_n: int = 20) -> Dict[st
         key=lambda s: s.score,
         reverse=True,
     )
+    new_dicts = [s.to_dict() for s in ranked[:top_n]]
+
+    # Keep recent signals of categories this run did not rescan, so a one-category scan
+    # does not wipe the other categories from amazon_latest.json.
+    new_asins = {(d.get("metrics") or {}).get("asin") for d in new_dicts}
+    merged_signals = new_dicts + [
+        s for s in _carry_over_signals(scanned_ok_cats)
+        if (s.get("metrics") or {}).get("asin") not in new_asins
+    ]
+    merged_signals.sort(key=lambda x: x.get("score", 0), reverse=True)
 
     report = {
         "source": "amazon",
         "started_at": started,
         "finished_at": utc_now_iso(),
         "baseline_run": stats["first_run_pages"] == stats["pages_ok"] and stats["pages_ok"] > 0,
-        "stats": {**stats, "signals_above_threshold": len(ranked)},
-        "signals": [s.to_dict() for s in ranked[:top_n]],
+        "stats": {**stats, "signals_above_threshold": len(ranked), "signals_carried_over": len(merged_signals) - len(new_dicts)},
+        "signals": merged_signals,
         "page_errors": page_errors,
     }
     path = write_report("amazon", report)

@@ -1,6 +1,7 @@
 import abc
 import asyncio
 import logging
+import time
 from typing import Any, List, Optional
 from tenacity import retry, stop_after_attempt, wait_exponential
 from google import genai
@@ -86,7 +87,23 @@ class BaseAgent(abc.ABC):
                 await asyncio.sleep(waits[round_no])
         raise RuntimeError("No response received from Gemini API.")
 
-    _SEARCH_QUOTA_EXHAUSTED = False
+    # Google Search Grounding gate. Disabled by setting (no billing) or paused for a cooldown after a 429.
+    SEARCH_COOLDOWN_SECONDS = 600
+    _search_disabled_until: float = 0.0
+    _grounding_off_logged: bool = False
+
+    @staticmethod
+    def search_grounding_enabled() -> bool:
+        """True only when GEMINI_SEARCH_GROUNDING=true in .env (requires a billing-enabled key)."""
+        try:
+            from config.settings import get_settings
+            return bool(get_settings().gemini_search_grounding_enabled)
+        except Exception:
+            return False
+
+    @classmethod
+    def search_available(cls) -> bool:
+        return cls.search_grounding_enabled() and time.monotonic() >= cls._search_disabled_until
 
     async def _call_gemini_once(
         self,
@@ -120,12 +137,16 @@ class BaseAgent(abc.ABC):
             base_config_kwargs["response_mime_type"] = "application/json"
             base_config_kwargs["response_json_schema"] = response_schema
 
-        # Skip redundant search attempts if this API key already hit 429 (0 RPD on Google Search tool)
-        if enable_search and not BaseAgent._SEARCH_QUOTA_EXHAUSTED:
+        if enable_search and BaseAgent.search_available():
             search_modes = [True, False]
         else:
-            if enable_search and BaseAgent._SEARCH_QUOTA_EXHAUSTED:
-                logger.info("ℹ️ Google Search Grounding kvotası API açarında bağlıdır (0 RPD) — canlı Trend Radar + RSS məlumatları ilə davam edilir.")
+            if enable_search and not BaseAgent.search_grounding_enabled():
+                if not BaseAgent._grounding_off_logged:
+                    BaseAgent._grounding_off_logged = True
+                    logger.info("ℹ️ Google Search Grounding ayarla söndürülüb (GEMINI_SEARCH_GROUNDING=false) — Trend Radar + RSS məlumatları ilə davam edilir.")
+            elif enable_search:
+                remaining = int(BaseAgent._search_disabled_until - time.monotonic())
+                logger.info(f"ℹ️ Google Search Grounding 429-dan sonra pauzadadır (~{remaining}s qalıb) — Trend Radar + RSS ilə davam edilir.")
             search_modes = [False]
         last_error = None
 
@@ -160,10 +181,10 @@ class BaseAgent(abc.ABC):
                         last_error = e
                         err_str = str(e).lower()
                         if with_search and ("429" in err_str or "quota" in err_str or "resource_exhausted" in err_str):
-                            BaseAgent._SEARCH_QUOTA_EXHAUSTED = True
+                            BaseAgent._search_disabled_until = time.monotonic() + BaseAgent.SEARCH_COOLDOWN_SECONDS
                             logger.warning(
-                                "⚠️ API açarında Google Search Grounding kvotası 0 RPD / tükənib (429 RESOURCE_EXHAUSTED). "
-                                "Axtarışsız + canlı RSS/Radar rejiminə keçilir..."
+                                "⚠️ Google Search Grounding 429 RESOURCE_EXHAUSTED qaytardı — "
+                                f"{BaseAgent.SEARCH_COOLDOWN_SECONDS // 60} dəqiqəlik pauza, axtarışsız + RSS/Radar rejiminə keçilir..."
                             )
                             quota_aborted_search = True
                             break

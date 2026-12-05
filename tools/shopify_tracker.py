@@ -49,6 +49,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from tools import radar_history
 from tools.radar_common import (
     PoliteSession,
     RadarSignal,
@@ -96,9 +97,13 @@ def _normalise_product(p: Dict[str, Any], domain: str) -> Dict[str, Any]:
         "tags": p.get("tags", []),
         "published_at": p.get("published_at"),
         "created_at": p.get("created_at"),
+        # updated_at moves on edits and (in many stores) on inventory changes: a stock-movement hint
+        "updated_at": p.get("updated_at"),
         "price": min(prices) if prices else None,
         "compare_at_price": max(compares) if compares else None,
         "available": any(v.get("available") for v in variants),
+        "variants_total": len(variants),
+        "variants_available": sum(1 for v in variants if v.get("available")),
         "image": images[0].get("src", "") if images else "",
         "url": f"https://{domain}/products/{p.get('handle', '')}",
     }
@@ -211,17 +216,24 @@ def _score_product(
 
 
 def _apply_cross_store(signals: List[RadarSignal], threshold: float = 0.5) -> None:
-    """Boost products that have look-alikes in other tracked stores."""
+    """
+    Boost products spreading to a few stores (2-4 in total). Five or more means the market is
+    already crowded: no bonus, only a note.
+    """
     tokens = [title_tokens(s.title) for s in signals]
     for i, s in enumerate(signals):
         others = {
             signals[j].origin for j in range(len(signals))
             if j != i and signals[j].origin != s.origin and jaccard(tokens[i], tokens[j]) >= threshold
         }
-        if others:
+        if not others:
+            continue
+        s.metrics["cross_store_matches"] = sorted(others)
+        if len(others) <= 3:
             s.score += 20
-            s.metrics["cross_store_matches"] = sorted(others)
             s.reasons.append(f"🔗 Oxşar məhsul digər mağazalarda da var: {', '.join(sorted(others)[:3])}")
+        else:
+            s.reasons.append(f"⚠️ Doyma riski: oxşar məhsul {len(others) + 1} mağazada satılır")
 
 
 # ──────────────────────────── MAIN SCAN ──────────────────────────────────────
@@ -289,12 +301,15 @@ def run_scan(stores: Optional[List[str]] = None, category: Optional[str] = None,
 
         cat = domain_to_category.get(domain.lower(), "general")
         new_snapshot: Dict[str, Any] = {}
+        signal_ids: set = set()
         for prod in res["products"]:
             pid = prod["id"]
             best_rank = rank_map.get(pid)
             new_snapshot[pid] = {
                 "title": prod["title"], "price": prod["price"],
                 "available": prod["available"], "best_rank": best_rank,
+                "updated_at": prod.get("updated_at"),
+                "variants_available": prod.get("variants_available"),
             }
             if contains_any(f"{prod['title']} {prod['product_type']}", exclude):
                 continue
@@ -303,13 +318,20 @@ def run_scan(stores: Optional[List[str]] = None, category: Optional[str] = None,
             )
             if score <= 0:
                 continue
+            if score >= int(cfg["min_score"]):
+                signal_ids.add(pid)
             all_signals.append(RadarSignal(
                 source="shopify", origin=domain, title=prod["title"], url=prod["url"],
                 score=score, reasons=reasons, image=prod["image"], price=prod["price"],
                 metrics={**metrics, "vendor": prod["vendor"], "product_type": prod["product_type"], "category": cat},
             ))
 
-        snapshots.save(domain, {"fetched_at": utc_now_iso(), "products": new_snapshot})
+        observed_at = utc_now_iso()
+        snapshots.save(domain, {"fetched_at": observed_at, "products": new_snapshot})
+        radar_history.record_shopify_scan(
+            domain, cat, res["products"], prev_products, prev_exists,
+            rank_map, signal_ids, exclude, observed_at,
+        )
 
     _apply_cross_store(all_signals)
     min_score = int(cfg["min_score"])

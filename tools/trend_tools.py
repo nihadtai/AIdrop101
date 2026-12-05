@@ -6,6 +6,9 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 import requests
 from tools.rapidapi_tiktok import get_real_tiktok_trends_for_category
+from tools import amazon_movers
+from tools.amazon_tracker import DASHBOARD_TO_AMAZON_SLUGS
+from tools.radar_common import contains_any, load_radar_config
 
 logger = logging.getLogger(__name__)
 
@@ -104,34 +107,132 @@ def _load_live_radar_signals(source: str, category: str = "", limit: int = 5) ->
         return []
 
 
-def find_radar_image_for_product(product_name: str) -> str:
-    """Return an authentic CDN product image from live Shopify/Amazon radar reports when title matches."""
-    if not product_name or len(product_name.strip()) < 3:
-        return ""
-    import re as _re
-    query_tokens = {w for w in _re.findall(r"[a-z0-9]+", product_name.lower()) if len(w) >= 3 and w not in _STOPWORDS}
-    if not query_tokens:
-        return ""
-    best_img = ""
-    best_score = 0
-    for src in ("amazon", "shopify"):
-        path = REPORTS_DIR / f"{src}_latest.json"
+AMAZON_SNAPSHOT_DIR = PROJECT_ROOT / "data" / "radar" / "amazon"
+# Dashboard category word -> Amazon radar snapshot file prefix (data/radar/amazon/<key>__<list>.json).
+# Single source of truth: the slug map used by the Amazon tracker itself.
+_AMAZON_SNAPSHOT_KEYS: Dict[str, str] = {k: v[0] for k, v in DASHBOARD_TO_AMAZON_SLUGS.items()}
+
+
+def _amazon_snapshot_fallback(category: str, limit: int = 5) -> List[Dict[str, Any]]:
+    """
+    Read the per-category Amazon radar snapshots when the latest report has no signal for this category.
+    Prefers Hot New Releases and early-trend items (few reviews). Items carry title/price/reviews but no image.
+    """
+    words = [w for w in (category or "").lower().replace("&", " ").split() if w]
+    key = next((_AMAZON_SNAPSHOT_KEYS[w] for w in words if w in _AMAZON_SNAPSHOT_KEYS), None)
+    if not key:
+        return []
+    out: List[Dict[str, Any]] = []
+    for list_type in ("new-releases", "bestsellers"):
+        path = AMAZON_SNAPSHOT_DIR / f"{key}__{list_type}.json"
         if not path.exists():
             continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            for s in data.get("signals", []):
-                img = str(s.get("image") or "").strip()
-                if not img.startswith("http"):
-                    continue
-                title_tokens = set(_re.findall(r"[a-z0-9]+", str(s.get("title") or "").lower()))
-                overlap = len(query_tokens & title_tokens)
-                if overlap >= 2 and overlap > best_score:
-                    best_score = overlap
-                    best_img = img
-        except Exception:
+        except Exception as e:
+            logger.debug(f"Amazon snapshot read error ({path.name}): {e}")
             continue
-    return best_img
+        for asin, it in (data.get("items") or {}).items():
+            out.append({
+                "title": it.get("title"),
+                "price": it.get("price"),
+                "image": "",
+                "url": f"https://www.amazon.com/dp/{asin}",
+                "reasons": [f"Amazon {list_type} #{it.get('rank')}"],
+                "metrics": {"asin": asin, "rank": it.get("rank"), "reviews": it.get("reviews"),
+                            "list_type": list_type, "category": key},
+                "snapshot_fetched_at": data.get("fetched_at"),
+            })
+    # New releases first (list order), then fewest reviews = least saturated
+    out.sort(key=lambda s: (s["metrics"]["list_type"] != "new-releases", s["metrics"].get("reviews") or 10**9))
+    return out[:limit]
+
+
+def _amazon_movers_for(category: str, limit: int = 10) -> List[Dict[str, Any]]:
+    """
+    Movers & Shakers analysis for a dashboard category phrase. A specific category may trigger one
+    (cached, budget-limited) Apify run; a generic request only reads already cached lists.
+    """
+    words = [w for w in (category or "").lower().replace("&", " ").split() if w]
+    slug = next((_AMAZON_SNAPSHOT_KEYS[w] for w in words if w in _AMAZON_SNAPSHOT_KEYS), None)
+    if slug:
+        results = [amazon_movers.get_movers(slug)]
+    else:
+        results = [amazon_movers.cached_movers(s) for s in sorted(set(_AMAZON_SNAPSHOT_KEYS.values()))]
+    cfg = load_radar_config().get("amazon", {})
+    blocked = list(cfg.get("exclude_brands", [])) + list(cfg.get("exclude_terms", []))
+    items = [
+        m for res in results if res["ok"]
+        for m in amazon_movers.analyze(res)
+        if not contains_any(m["title"], blocked)
+    ]
+    items.sort(key=lambda m: (not m["is_new_entry"], -(m["rank_change"] or 0), m["movers_rank"] or 999))
+    return items[:limit]
+
+
+def _iter_radar_items() -> List[Dict[str, Any]]:
+    """All radar items usable for title matching: live reports (with image) + Amazon category snapshots."""
+    items: List[Dict[str, Any]] = []
+    for src in ("amazon", "shopify"):
+        path = REPORTS_DIR / f"{src}_latest.json"
+        if path.exists():
+            try:
+                items.extend(json.loads(path.read_text(encoding="utf-8")).get("signals", []))
+            except Exception:
+                pass
+    if AMAZON_SNAPSHOT_DIR.exists():
+        for path in AMAZON_SNAPSHOT_DIR.glob("*__*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            for asin, it in (data.get("items") or {}).items():
+                items.append({"title": it.get("title"), "price": it.get("price"), "image": "",
+                              "url": f"https://www.amazon.com/dp/{asin}", "metrics": {}})
+    return items
+
+
+def find_radar_match(product_name: str, require_image: bool = False) -> Dict[str, Any]:
+    """
+    Best radar item whose title shares the most core tokens with `product_name`
+    (only items with an image when `require_image`).
+    Returns {} or {title, url, image, price, suggested_dtc_price, overlap, coverage}, where
+    coverage = share of the product-name tokens found in the radar title (0..1).
+    """
+    if not product_name or len(product_name.strip()) < 3:
+        return {}
+    import re as _re
+    query_tokens = {w for w in _re.findall(r"[a-z0-9]+", product_name.lower()) if len(w) >= 3 and w not in _STOPWORDS}
+    if not query_tokens:
+        return {}
+    best: Dict[str, Any] = {}
+    best_key = (0, 0)
+    for s in _iter_radar_items():
+        title_tokens = set(_re.findall(r"[a-z0-9]+", str(s.get("title") or "").lower()))
+        overlap = len(query_tokens & title_tokens)
+        if overlap < 2:
+            continue
+        img = str(s.get("image") or "").strip()
+        if require_image and not img.startswith("http"):
+            continue
+        key = (overlap, 1 if img.startswith("http") else 0)  # prefer items with an image on ties
+        if key > best_key:
+            best_key = key
+            best = {
+                "title": s.get("title"),
+                "url": s.get("url"),
+                "image": img if img.startswith("http") else "",
+                "price": s.get("price"),
+                "suggested_dtc_price": (s.get("metrics") or {}).get("suggested_dtc_price"),
+                "overlap": overlap,
+                "coverage": round(overlap / len(query_tokens), 2),
+            }
+    return best
+
+
+def find_radar_image_for_product(product_name: str) -> str:
+    """Return an authentic CDN product image from live Shopify/Amazon radar reports when title matches."""
+    return find_radar_match(product_name, require_image=True).get("image", "")
 
 
 def search_tiktok_trends(category: str) -> str:
@@ -175,7 +276,7 @@ def search_google_trends(keyword: str, timeframe: str = "today 1-m") -> str:
     try:
         recent_buzz = _fetch_live_google_14d_trends(f"{keyword} viral trend buy", limit=4)
         response_data = {
-            "platform": "Google Trends & Web Grounding",
+            "platform": "Google News (14 days)",
             "keyword": keyword,
             "timeframe": "Son 14 gün (when:14d)",
             "article_count_last_14d": len(recent_buzz),
@@ -199,15 +300,20 @@ def search_amazon_bestsellers(category: str) -> str:
     logger.info(f"Searching Amazon Movers & Hot New Releases for category: {category}")
     try:
         live_amazon = _load_live_radar_signals("amazon", category=category, limit=5)
+        timeframe = "Son 24-48 saatlıq radar sıçrayışları"
+        if not live_amazon:
+            live_amazon = _amazon_snapshot_fallback(category, limit=8)
+            if live_amazon:
+                timeframe = f"Kateqoriya snapshot-u ({live_amazon[0].get('snapshot_fetched_at') or 'tarix bilinmir'})"
         bestsellers = []
         for a in live_amazon:
             m = a.get("metrics", {})
             bestsellers.append({
                 "product": a.get("title"),
-                "rank": m.get("rank", 1),
-                "avg_rating": m.get("rating", 4.5),
-                "reviews_count": m.get("reviews", 50),
-                "is_early_trend": (m.get("reviews") or 0) <= 200,
+                "rank": m.get("rank"),
+                "avg_rating": m.get("rating"),
+                "reviews_count": m.get("reviews"),
+                "is_early_trend": m.get("reviews") is not None and m["reviews"] <= 200,
                 "price": a.get("price"),
                 "suggested_dtc_price": m.get("suggested_dtc_price"),
                 "reasons": a.get("reasons", []),
@@ -217,8 +323,9 @@ def search_amazon_bestsellers(category: str) -> str:
 
         response_data = {
             "platform": "Amazon Hot New Releases & Movers",
-            "timeframe": "Son 24-48 saatlıq radar sıçrayışları",
+            "timeframe": timeframe,
             "category": category,
+            "movers_and_shakers": _amazon_movers_for(category),
             "bestsellers": bestsellers,
         }
         return json.dumps(response_data, ensure_ascii=False)

@@ -1,0 +1,886 @@
+"""
+Winning-product score
+=====================
+
+``sales velocity (V) + ad longevity (A) + demand trend (T) + margin (M) - saturation (S)``
+
+Every pillar is a deterministic function of recorded data and returns a ``PillarResult`` with
+its evidence. Missing data is reported as ``available=False``; nothing is guessed.
+Thresholds live in ``config/radar_sources.json`` -> ``scoring``.
+
+The pillars are combined by ``final_score``, filtered by ``gate_reasons`` and ranked by
+``rank_candidates``. Weights are assumptions to be calibrated against real sales.
+
+CLI (local data and caches only; ``--enrich N`` makes paid/quota calls for the top N)::
+
+    python -m tools.winning_score --category kitchen --explain
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import statistics
+import sys
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from tools import radar_common, radar_history, scoring_data, source_1688
+from tools.product_clusters import CatalogIndex
+from tools.unit_economics import net_profit_at
+
+logger = logging.getLogger(__name__)
+
+DEFAULTS: Dict[str, Any] = {
+    "velocity": {
+        "window_days": 14,
+        "baseline_min_days": 3,      # rank/review comparison point: 3-14 days old, closest to 7
+        "baseline_target_days": 7,
+        "full_list_min_items": 20,   # only such a scan proves an item was *not* on the list
+        "absent_rank": 45,
+        "top_rank": 30,
+        "stale_hours": 72,
+        "cross_platform_bonus": 10,
+    },
+    "trend": {
+        "enabled": True,
+        "actor": "apify~google-trends-scraper",
+        "backup_actor": "unitbytes~google-trends-scraper",
+        "backup_per_result_usd": 0.00045,
+        "geo": "US",
+        "time_range": "today 3-m",
+        "ttl_hours": 72,
+        "batch_size": 20,
+        "per_result_usd": 0.003,
+        "recent_days": 28,
+        "min_points": 45,
+        "past_peak_ratio": 0.5,
+        "past_peak_factor": 0.6,
+        "low_volume_zero_share": 0.3,
+        "low_volume_cap": 30,
+    },
+    "margin": {
+        "amazon_to_dtc_uplift": 1.5,
+        "default_shipping_usd": 5.0,
+        "min_margin_multiple": 3.0,
+        "low_net_profit_usd": 8.0,
+        "low_net_factor": 0.7,
+        "min_similarity": 52,
+        "min_cost_share": 0.08,
+        "catalog_price_band": [0.6, 2.5],
+        "catalog_min_stores": 2,
+        "max_amazon_price_usd": 60.0,  # above this it is not a dropshipping product
+        "ttl_hours": 24,
+        "empty_ttl_hours": 6,
+        "request_delay_s": 1.2,
+    },
+    "source_1688": {                      # used only when CJ has no supplier
+        "enabled": True,
+        "actor": "crawleast~1688-image-search-scraper",
+        "max_results": 8,
+        "top_matches": 5,
+        "min_matches": 3,
+        "max_price_spread": 5.0,
+        "max_moq": 10,
+        "min_cost_share": 0.02,
+        "ttl_hours": 168,
+        # landed-cost assumptions, not quotes: adjust to the real agent/3PL and tariff
+        "domestic_shipping_usd": 0.5,
+        "agent_fee_pct": 0.08,
+        "import_duty_pct": 0.30,
+        "intl_shipping_usd": 5.0,
+    },
+    "saturation": {
+        "block_score": 85,
+        "block_min_stores": 10,
+        "old_age_days": 180,
+        "old_age_trend_below": 40,
+        "old_age_points": 20,
+    },
+    "ads": {"enabled": False, "weight": 0.0},
+    "final": {
+        "weights": {"velocity": 0.40, "trend": 0.25, "margin": 0.35},  # "ads" weight lives in the ads block
+        "saturation_weight": 0.5,
+        "stale_confidence_factor": 0.5,  # a stale pillar counts only this much towards confidence
+        # cheap branded goods that cannot be dropshipped; added to amazon.exclude_brands
+        "exclude_brands": [],
+        # Agent 1 fetches missing trend/CJ/1688 data for this many top candidates (paid Apify runs)
+        "agent_enrich_top": 6,
+    },
+    # Daily paid enrichment by the webapp scheduler; off until the Apify account is funded
+    "scheduler": {
+        "enabled": False,
+        "categories": ["electronics", "home", "beauty", "fashion", "kitchen",
+                       "fitness", "kids", "pet", "automotive", "outdoor"],
+        "top_per_category": 10,
+    },
+}
+
+
+def load_scoring_config() -> Dict[str, Any]:
+    user = radar_common.load_radar_config().get("scoring", {})
+    return {key: {**value, **user.get(key, {})} for key, value in DEFAULTS.items()}
+
+
+@dataclass
+class PillarResult:
+    score: Optional[float] = None
+    available: bool = False
+    partial: bool = False
+    stale: bool = False
+    reject_reason: str = ""
+    evidence: List[Dict[str, Any]] = field(default_factory=list)
+    details: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def _clip(x: float) -> float:
+    return max(0.0, min(1.0, x))
+
+
+def _ev(source: str, value: str, url: str = "", fetched_at: str = "") -> Dict[str, Any]:
+    return {"source": source, "value": value, "url": url, "fetched_at": fetched_at}
+
+
+# ──────────────────────────── A. SALES VELOCITY ──────────────────────────────
+
+def _with_times(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out = [{**r, "_at": radar_common.parse_iso(r.get("observed_at"))} for r in rows]
+    return sorted((r for r in out if r["_at"]), key=lambda r: r["_at"])
+
+
+def _baseline(rows: List[Dict[str, Any]], latest_at: datetime, cfg: Dict[str, Any], value: str) -> Optional[Dict[str, Any]]:
+    """The earlier row (with ``value``) whose age is closest to the target inside the window."""
+    low, high = float(cfg["baseline_min_days"]), float(cfg["window_days"])
+    target = float(cfg["baseline_target_days"])
+    aged = [((latest_at - r["_at"]).total_seconds() / 86400, r) for r in rows if r.get(value) is not None]
+    aged = [(age, r) for age, r in aged if low <= age <= high]
+    return min(aged, key=lambda x: abs(x[0] - target))[1] if aged else None
+
+
+def _was_absent(scans: List[tuple], latest_at: datetime, cfg: Dict[str, Any]) -> bool:
+    """True when the list was fully scanned around the baseline time (so a missing item was not on it)."""
+    low, high = float(cfg["baseline_min_days"]), float(cfg["window_days"])
+    return any(
+        count >= int(cfg["full_list_min_items"]) and low <= (latest_at - at).total_seconds() / 86400 <= high
+        for at, count in scans
+    )
+
+
+def _amazon_velocity(
+    rows: List[Dict[str, Any]], scans: List[tuple], now: datetime, cfg: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """Velocity of one Amazon item on one list. ``scans`` = [(time, rows in that scan)] of the list."""
+    window = timedelta(days=float(cfg["window_days"]))
+    rows = [r for r in _with_times(rows) if now - r["_at"] <= window]
+    if not rows:
+        return None
+    latest = rows[-1]
+    top = int(cfg["top_rank"])
+    parts: Dict[str, float] = {}
+    facts: List[str] = []
+
+    rank = latest.get("rank")
+    base = _baseline(rows[:-1], latest["_at"], cfg, "rank")
+    base_rank = base["rank"] if base else None
+    if base_rank is None and rank and _was_absent(scans, latest["_at"], cfg):
+        base_rank = int(cfg["absent_rank"])
+    if rank and base_rank:
+        parts["rank_gain"] = 35 * _clip(math.log2(base_rank / rank) / 2)
+        facts.append(f"rank {base_rank}→{rank}")
+    elif rank:
+        facts.append(f"rank {rank}")
+
+    review_base = _baseline(rows[:-1], latest["_at"], cfg, "reviews")
+    if review_base and latest.get("reviews") is not None:
+        days = (latest["_at"] - review_base["_at"]).total_seconds() / 86400
+        gained = latest["reviews"] - review_base["reviews"]
+        rate = gained / days / max(review_base["reviews"], 20)
+        parts["review_rate"] = 25 * _clip(rate / 0.05)
+        facts.append(f"+{max(gained, 0)} rəy / {days:.0f} gün")
+
+    pct = latest.get("pct_change")
+    if pct:
+        parts["mover"] = 20 * _clip(pct / 300)
+        facts.append(f"Movers +{pct}%")
+    elif latest.get("list_type") == "movers-and-shakers":
+        parts["mover"] = 10.0  # the actor gives no percentage; presence alone is worth half
+        facts.append("Movers & Shakers siyahısında")
+
+    scan_days = {at.date() for at, _ in scans if timedelta(0) <= now - at <= window}
+    seen_top = {r["_at"].date() for r in rows if r.get("rank") and r["rank"] <= top}
+    scan_days |= {r["_at"].date() for r in rows}
+    partial = "rank_gain" not in parts and "review_rate" not in parts
+    if len(scan_days) >= 2:
+        parts["persistence"] = 20 * len(seen_top) / len(scan_days)
+        facts.append(f"top-{top}: {len(seen_top)}/{len(scan_days)} gün")
+    else:
+        partial = True
+    if partial and "rank_gain" not in parts and rank:
+        parts["level"] = 20 * _clip((int(cfg["absent_rank"]) - rank) / (int(cfg["absent_rank"]) - 1))
+
+    return {
+        "score": sum(parts.values()), "parts": parts, "partial": partial, "latest_at": latest["_at"],
+        "evidence": _ev("amazon", f"{latest.get('list_type')}: " + ", ".join(facts),
+                        latest.get("url") or "", latest.get("observed_at") or ""),
+    }
+
+
+def _shopify_velocity(
+    items: List[List[Dict[str, Any]]], published_recently: bool, now: datetime, cfg: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """Velocity over all Shopify members of a cluster (``items`` = observations per product)."""
+    window = timedelta(days=float(cfg["window_days"]))
+    top = int(cfg["top_rank"])
+    series = [[r for r in _with_times(rows) if now - r["_at"] <= window] for rows in items]
+    series = [s for s in series if s]
+    if not series:
+        return None
+
+    best_rank, best_gain, restocks, top_stores = None, 0.0, 0, set()
+    for rows in series:
+        latest = rows[-1]
+        rank = latest.get("best_rank")
+        if rank:
+            best_rank = rank if best_rank is None else min(best_rank, rank)
+            if rank <= top:
+                top_stores.add(latest.get("origin"))
+            base = _baseline(rows[:-1], latest["_at"], cfg, "best_rank")
+            if base:
+                best_gain = max(best_gain, math.log2(base["best_rank"] / rank))
+        flags = [r.get("available") for r in rows if r.get("available") is not None]
+        restocks += sum(1 for a, b in zip(flags, flags[1:]) if not a and b)
+
+    parts = {
+        "rank": 30 * _clip(1 - (best_rank - 1) / 50) if best_rank else 0.0,
+        "rank_gain": 30 * _clip(best_gain / 2),
+        "stores": 20 * _clip((len(top_stores) - 1) / 3),
+        "restock": 10 * _clip(restocks / 2),
+        "new": 10.0 if published_recently and top_stores else 0.0,
+    }
+    latest = max((rows[-1] for rows in series), key=lambda r: r["_at"])
+    facts = [f"{len(series)} məhsul"]
+    facts.append(f"best-seller #{best_rank}" if best_rank else "best-seller sırası yoxdur")
+    if restocks:
+        facts.append(f"{restocks} restock")
+    days = {r["_at"].date() for rows in series for r in rows}
+    return {
+        "score": sum(parts.values()), "parts": parts, "partial": best_rank is None or len(days) < 2,
+        "latest_at": latest["_at"],
+        "evidence": _ev("shopify", ", ".join(facts), latest.get("url") or "", latest.get("observed_at") or ""),
+    }
+
+
+def velocity_pillar(
+    observations: List[Dict[str, Any]],
+    scans_by_origin: Dict[str, List[tuple]],
+    published_recently: bool,
+    cfg: Dict[str, Any],
+    now: Optional[datetime] = None,
+) -> PillarResult:
+    now = now or datetime.now(timezone.utc)
+    amazon: Dict[tuple, List[Dict[str, Any]]] = {}
+    shopify: Dict[str, List[Dict[str, Any]]] = {}
+    for row in observations:
+        if row["source"] == "amazon":
+            amazon.setdefault((row["item_key"], row.get("origin") or ""), []).append(row)
+        else:
+            shopify.setdefault(row["item_key"], []).append(row)
+
+    a_results = [
+        r for (_, origin), rows in amazon.items()
+        if (r := _amazon_velocity(rows, scans_by_origin.get(origin, []), now, cfg))
+    ]
+    a = max(a_results, key=lambda r: r["score"], default=None)
+    s = _shopify_velocity(list(shopify.values()), published_recently, now, cfg)
+    sides = [x for x in (a, s) if x]
+    if not sides:
+        return PillarResult()
+
+    lead = max(sides, key=lambda r: r["score"])
+    score = lead["score"] + (float(cfg["cross_platform_bonus"]) if a and s else 0.0)
+    newest = max(r["latest_at"] for r in sides)
+    return PillarResult(
+        score=round(min(100.0, score), 1),
+        available=True,
+        partial=lead["partial"],
+        stale=now - newest > timedelta(hours=float(cfg["stale_hours"])),
+        evidence=[r["evidence"] for r in sides],
+        details={"parts": {k: round(v, 1) for k, v in lead["parts"].items()}, "cross_platform": bool(a and s)},
+    )
+
+
+# ──────────────────────────── B. AD LONGEVITY (NOT CONNECTED) ────────────────
+
+class AdSignalProvider:
+    """
+    Source of ad data. A real provider should return, per keyword: active ad count, median age
+    of the active ads in days, distinct advertisers, and whether ads stayed active >= 14 days.
+    """
+
+    def fetch(self, keyword: str, country: str = "US") -> Optional[Dict[str, Any]]:
+        raise NotImplementedError
+
+
+class NullAdProvider(AdSignalProvider):
+    def fetch(self, keyword: str, country: str = "US") -> Optional[Dict[str, Any]]:
+        return None
+
+
+def ads_pillar() -> PillarResult:
+    return PillarResult(details={"note": "Reklam datası qoşulmayıb"})
+
+
+# ──────────────────────────── C. DEMAND TREND ────────────────────────────────
+
+def trend_pillar(trend: Optional[Dict[str, Any]], keyword: str, cfg: Dict[str, Any]) -> PillarResult:
+    """
+    ``ratio`` = mean of the last 28 days / mean of the days before; 0.8x -> 0, 2.0x -> 100.
+
+    Google normalises every query to a 0-100 scale, so absolute volume is unknown. Many zero
+    days are the only visible sign of a low-volume query.
+    """
+    series = (trend or {}).get("series") or []
+    recent_days = int(cfg["recent_days"])
+    if len(series) < int(cfg["min_points"]) or max(series) <= 0:
+        return PillarResult(details={"keyword": keyword})
+
+    recent = statistics.mean(series[-recent_days:])
+    prior = statistics.mean(series[:-recent_days])
+    ratio = recent / prior if prior > 0 else (2.0 if recent > 0 else 0.0)
+    score = 100 * _clip((ratio - 0.8) / 1.2)
+
+    flags: List[str] = []
+    weekly = [statistics.mean(series[i:i + 7]) for i in range(len(series) - 6)]  # one-day spikes smoothed
+    if recent / max(weekly) < float(cfg["past_peak_ratio"]):
+        score *= float(cfg["past_peak_factor"])
+        flags.append("pik keçib")
+    zero_share = sum(1 for v in series if v == 0) / len(series)
+    if zero_share >= float(cfg["low_volume_zero_share"]):
+        score = min(score, float(cfg["low_volume_cap"]))
+        flags.append("aşağı axtarış həcmi")
+
+    text = f"'{keyword}': son {recent_days} gün əvvəlkinə nisbətən {ratio:.2f}x"
+    if flags:
+        text += " (" + ", ".join(flags) + ")"
+    return PillarResult(
+        score=round(score, 1), available=True,
+        evidence=[_ev("google_trends", text, trend.get("url", ""), trend.get("fetched_at", ""))],
+        details={"keyword": keyword, "ratio": round(ratio, 2), "flags": flags},
+    )
+
+
+# ──────────────────────────── D. MARGIN ──────────────────────────────────────
+
+def margin_pillar(
+    retail: Optional[Dict[str, Any]],
+    supplier: Optional[Dict[str, Any]],
+    shipping_usd: Optional[float],
+    cfg: Dict[str, Any],
+    fetched_at: str = "",
+) -> PillarResult:
+    """
+    ``retail`` = {"price", "source", "url"}; ``supplier`` = a CJ candidate or a 1688 estimate
+    (``source_1688.estimate_supplier``). Only a CJ cost counts as verified.
+    """
+    details: Dict[str, Any] = {
+        "retail_price_usd": (retail or {}).get("price"),
+        "retail_source": (retail or {}).get("source"),
+        "margin_verified": False,
+    }
+    amazon_price = (retail or {}).get("amazon_price")
+    cap = float(cfg["max_amazon_price_usd"])
+    too_expensive = (
+        f"Amazon qiyməti ${amazon_price:.2f} dropship aralığından yuxarıdır (>${cap:g})"
+        if amazon_price and amazon_price > cap else ""
+    )
+    if not retail or not supplier:
+        return PillarResult(reject_reason=too_expensive, details=details)
+
+    source = supplier.get("source", "cj")
+    if source == "1688":
+        shipping_usd = None
+    shipping_estimated = shipping_usd is None
+    if source == "1688":
+        shipping = float(supplier["extras_usd"])
+    else:
+        shipping = float(cfg["default_shipping_usd"]) if shipping_estimated else float(shipping_usd)
+    price, cost = float(retail["price"]), float(supplier["cost"])
+    landed = round(cost + shipping, 2)
+    multiple = round(price / landed, 2)
+    net = net_profit_at(price, landed)
+    score = 100 * _clip((multiple - 2.0) / 3.0)
+    if net < float(cfg["low_net_profit_usd"]):
+        score *= float(cfg["low_net_factor"])
+
+    minimum = float(cfg["min_margin_multiple"])
+    details.update(
+        landed_cost_usd=landed, margin_multiple=multiple, net_profit_usd=net, margin_verified=source == "cj",
+        shipping_estimated=shipping_estimated, cost_source=source,
+        supplier_hint=(
+            {"cj_pid": supplier.get("pid"), "cost": cost, "freight": None if shipping_estimated else shipping}
+            if source == "cj" else
+            {"offer_id": supplier.get("pid"), "url": supplier.get("url"), "cost": cost}
+        ),
+    )
+    if source == "1688":
+        cost_text = (
+            f"1688 təxmini: {supplier['matches']} oxşar şəklin medianı ¥{supplier['price_cny']:g} = ${cost:.2f}, "
+            f"üstəgəl çatdırılma/agent/rüsum fərziyyəsi ${shipping:.2f} = {multiple}x"
+        )
+    else:
+        ship_note = " (çatdırılma təxminidir)" if shipping_estimated else ""
+        cost_text = f"maya ${cost:.2f} + çatdırılma ${shipping:.2f}{ship_note} = {multiple}x"
+    return PillarResult(
+        score=round(score, 1), available=True,
+        partial=shipping_estimated or retail.get("source") == "amazon_estimate",
+        reject_reason=too_expensive or (f"marja aşağıdır ({multiple}x < {minimum:g}x)" if multiple < minimum else ""),
+        evidence=[
+            _ev(retail["source"], f"satış ${price:.2f}", retail.get("url", ""), fetched_at),
+            _ev(source, cost_text, supplier.get("url") or "", fetched_at),
+        ],
+        details=details,
+    )
+
+
+# ──────────────────────────── E. SATURATION (PENALTY) ────────────────────────
+
+def _step(value: Optional[int], steps: List[tuple]) -> Optional[int]:
+    """``steps`` = [(threshold, points)] descending; ``None`` input stays unknown."""
+    if value is None:
+        return None
+    return next((points for threshold, points in steps if value >= threshold), 0)
+
+
+def saturation_pillar(
+    *,
+    store_count: Optional[int],
+    amazon_reviews: Optional[int],
+    cj_listed: Optional[int],
+    age_days: Optional[float],
+    trend_score: Optional[float],
+    internal_users: Optional[int],
+    known_saturated: bool,
+    cfg: Dict[str, Any],
+) -> PillarResult:
+    components = {
+        "stores": _step(store_count, [(10, 90), (5, 60), (3, 30)]),
+        "amazon_reviews": _step(amazon_reviews, [(25000, 90), (5000, 60), (500, 25)]),
+        "cj_listed": _step(cj_listed, [(5000, 90), (1000, 60), (200, 30)]),
+        "internal_users": _step(internal_users, [(20, 60), (5, 30)]),
+    }
+    present = [v for v in components.values() if v is not None]
+    score = 0.6 * max(present) + 0.4 * statistics.mean(present) if present else 0.0
+
+    old = (
+        age_days is not None and age_days > float(cfg["old_age_days"])
+        and trend_score is not None and trend_score < float(cfg["old_age_trend_below"])
+    )
+    if old:
+        components["age"] = int(cfg["old_age_points"])
+        score = min(100.0, score + components["age"])
+    if not present and not old:
+        return PillarResult(reject_reason="doymuş məhsul siyahısındadır" if known_saturated else "")
+
+    reject = ""
+    if known_saturated:
+        reject = "doymuş məhsul siyahısındadır"
+    elif store_count is not None and store_count >= int(cfg["block_min_stores"]):
+        reject = f"{store_count} mağaza artıq satır"
+    elif score >= float(cfg["block_score"]):
+        reject = f"doyma balı {score:.0f}"
+
+    facts = []
+    if store_count is not None:
+        facts.append(f"{store_count} izlənən mağaza satır")
+    if amazon_reviews is not None:
+        facts.append(f"Amazon {amazon_reviews} rəy")
+    if cj_listed is not None:
+        facts.append(f"CJ-də {cj_listed} dəfə listlənib")
+    if internal_users:
+        facts.append(f"{internal_users} istifadəçiyə göstərilib")
+    return PillarResult(
+        score=round(score, 1), available=True, partial=cj_listed is None, reject_reason=reject,
+        evidence=[_ev("radar", ", ".join(facts))],
+        details={"components": {k: v for k, v in components.items() if v is not None}},
+    )
+
+
+# ──────────────────────────── COLLECTING THE INPUTS ──────────────────────────
+
+def _load_cluster(conn, cluster_id: str) -> Optional[Dict[str, Any]]:
+    row = conn.execute("SELECT * FROM clusters WHERE cluster_id = ?", (cluster_id,)).fetchone()
+    if row is None:
+        return None
+    cluster = dict(row)
+    cluster["observations"] = [dict(r) for r in conn.execute(
+        """
+        SELECT o.* FROM cluster_members m
+        JOIN observations o ON o.source = m.source AND o.item_key = m.item_key
+        WHERE m.cluster_id = ? ORDER BY o.observed_at
+        """,
+        (cluster_id,),
+    )]
+    return cluster
+
+
+def _load_scans(conn, origins: List[str]) -> Dict[str, List[tuple]]:
+    scans: Dict[str, List[tuple]] = {}
+    for origin in origins:
+        rows = conn.execute(
+            "SELECT observed_at, COUNT(*) AS n FROM observations WHERE origin = ? GROUP BY observed_at", (origin,)
+        )
+        scans[origin] = [(at, r["n"]) for r in rows if (at := radar_common.parse_iso(r["observed_at"]))]
+    return scans
+
+
+def _published_recently(conn, observations: List[Dict[str, Any]], now: datetime, days: float) -> bool:
+    for origin, title in {(r.get("origin"), r.get("title")) for r in observations if r["source"] == "shopify"}:
+        row = conn.execute(
+            "SELECT MAX(published_at) AS p FROM catalog_index WHERE store = ? AND title = ?", (origin, title)
+        ).fetchone()
+        published = radar_common.parse_iso(row["p"]) if row else None
+        if published and now - published <= timedelta(days=days):
+            return True
+    return False
+
+
+def _latest_value(observations: List[Dict[str, Any]], source: str, name: str) -> Dict[str, Dict[str, Any]]:
+    """Latest row that has ``name``, per item (observations are oldest first)."""
+    latest: Dict[str, Dict[str, Any]] = {}
+    for row in observations:
+        if row["source"] == source and row.get(name) is not None:
+            latest[row["item_key"]] = row
+    return latest
+
+
+def _retail_price(
+    observations: List[Dict[str, Any]], query: str, catalog: scoring_data.CatalogPrices, cfg: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """Own Shopify price, else matching catalogue products, else the Amazon price with an uplift."""
+    own = [r for r in _latest_value(observations, "shopify", "price").values() if r["price"] > 0]
+    amazon = [r for r in _latest_value(observations, "amazon", "price").values() if r["price"] > 0]
+    anchor = statistics.median(r["price"] for r in amazon) if amazon else None
+    if own:
+        return {"price": round(statistics.median(r["price"] for r in own), 2), "source": "shopify",
+                "url": own[0].get("url") or "", "amazon_price": anchor}
+    if anchor is None:
+        return None
+    found = catalog.retail_price(query, anchor, cfg["catalog_price_band"], int(cfg["catalog_min_stores"]))
+    if found:
+        return {"price": found["price"], "source": "shopify_catalog",
+                "url": f"https://{found['stores'][0]}", "stores": found["stores"], "amazon_price": anchor}
+    return {"price": round(anchor * float(cfg["amazon_to_dtc_uplift"]), 2), "source": "amazon_estimate",
+            "url": amazon[0].get("url") or "", "amazon_price": anchor}
+
+
+def evaluate_clusters(
+    cluster_ids: List[str],
+    *,
+    fetch_trends: bool = False,
+    fetch_cj: bool = False,
+    fetch_freight: bool = False,
+    fetch_1688: bool = False,
+    now: Optional[datetime] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Compute all pillars for the clusters. Without the ``fetch_*`` flags only local data and
+    caches are used (no network, no cost).
+    """
+    cfg = load_scoring_config()
+    now = now or datetime.now(timezone.utc)
+    with radar_history.connect() as conn:
+        clusters = [c for cid in cluster_ids if (c := _load_cluster(conn, cid))]
+        origins = sorted({r.get("origin") or "" for c in clusters for r in c["observations"]})
+        scans = _load_scans(conn, origins)
+        window = float(cfg["velocity"]["window_days"])
+        recent = {c["cluster_id"]: _published_recently(conn, c["observations"], now, window) for c in clusters}
+    if not clusters:
+        return {}
+
+    queries = {c["cluster_id"]: scoring_data.sourcing_query(c["title"]) for c in clusters}
+    trends = scoring_data.get_trends(list(queries.values()), cfg["trend"], fetch=fetch_trends)
+    catalog_prices = scoring_data.CatalogPrices()
+    catalog_stores = CatalogIndex()
+    users = scoring_data.count_users_shown([c["title"] for c in clusters])
+
+    from agents.product_research import _is_saturated  # lazy: agents import the LLM client
+
+    result: Dict[str, Dict[str, Any]] = {}
+    for c in clusters:
+        cid, obs, query = c["cluster_id"], c["observations"], queries[c["cluster_id"]]
+        trend = trend_pillar(trends.get(query), query, cfg["trend"])
+
+        retail = _retail_price(obs, query, catalog_prices, cfg["margin"])
+        quote = scoring_data.get_cj_quote(query, cfg["margin"], fetch=fetch_cj)
+        supplier = shipping = None
+        if quote:
+            supplier = scoring_data.pick_cj_supplier(
+                quote, (retail or {}).get("price"), float(cfg["margin"]["min_cost_share"])
+            )
+        cost_fetched_at = (quote or {}).get("fetched_at", "")
+        if supplier:
+            shipping = scoring_data.get_cj_freight(supplier["pid"], cfg["margin"], fetch=fetch_freight)
+        elif retail:
+            # paid, so never for items already outside the dropshipping price range
+            too_expensive = (retail.get("amazon_price") or 0) > float(cfg["margin"]["max_amazon_price_usd"])
+            images = [r["image"] for r in _latest_value(obs, "amazon", "image").values() if r["image"]]
+            if images and not too_expensive:
+                found = source_1688.search_by_image(images[-1], cfg["source_1688"], fetch=fetch_1688)
+                if found:
+                    supplier = source_1688.estimate_supplier(found, retail["price"], cfg["source_1688"])
+                    cost_fetched_at = found["fetched_at"]
+
+        reviews = [r["reviews"] for r in _latest_value(obs, "amazon", "reviews").values()]
+        first_seen = min((t for r in obs if (t := radar_common.parse_iso(r["observed_at"]))), default=None)
+        listed = [x["listed"] for x in (quote or {}).get("candidates", [])]
+        own_stores = {r.get("origin") for r in obs if r["source"] == "shopify"}
+        saturation = saturation_pillar(
+            store_count=len(own_stores | set(catalog_stores.stores_selling(c["title"]))),
+            amazon_reviews=max(reviews) if reviews else None,
+            cj_listed=max(listed) if listed else None,
+            age_days=(now - first_seen).total_seconds() / 86400 if first_seen else None,
+            trend_score=trend.score,
+            internal_users=users.get(c["title"]),
+            known_saturated=_is_saturated({"english_name": c["title"]}),
+            cfg=cfg["saturation"],
+        )
+
+        image_rows = [r for r in obs if r.get("image")]  # oldest first
+        url_rows = [r for r in obs if r.get("url")]
+        result[cid] = {
+            "cluster_id": cid, "title": c["title"], "category": c["category"], "query": query,
+            "image": image_rows[-1]["image"] if image_rows else "",
+            "url": url_rows[-1]["url"] if url_rows else "",
+            "pillars": {
+                "velocity": velocity_pillar(obs, scans, recent[cid], cfg["velocity"], now),
+                "ads": ads_pillar(),
+                "trend": trend,
+                "margin": margin_pillar(retail, supplier, shipping, cfg["margin"], cost_fetched_at),
+                "saturation": saturation,
+            },
+        }
+    return result
+
+
+# ──────────────────────────── FINAL SCORE AND GATES ──────────────────────────
+
+def final_score(pillars: Dict[str, PillarResult], cfg: Dict[str, Any]) -> Dict[str, float]:
+    """
+    ``cfg`` is the whole scoring config. Missing pillars are left out of the weighted mean
+    (and lower ``confidence``); the saturation penalty is applied only when it is known.
+    """
+    weights = dict(cfg["final"]["weights"])
+    weights["ads"] = float(cfg["ads"]["weight"]) if cfg["ads"]["enabled"] else 0.0
+    active = sum(weights.values())
+    present = {k: w for k, w in weights.items() if w > 0 and pillars[k].available}
+    total = sum(present.values())
+    if not total:
+        return {"final": 0.0, "confidence": 0.0, "rank_key": 0.0}
+
+    positive = sum(w * pillars[k].score for k, w in present.items()) / total
+    saturation = pillars["saturation"]
+    penalty = float(cfg["final"]["saturation_weight"]) * saturation.score if saturation.available else 0.0
+    final = max(0.0, min(100.0, positive - penalty))
+
+    stale = float(cfg["final"]["stale_confidence_factor"])
+    confidence = sum(w * (stale if pillars[k].stale else 1.0) for k, w in present.items()) / active
+    return {
+        "final": round(final, 1),
+        "confidence": round(confidence, 2),
+        "rank_key": round(final * (0.6 + 0.4 * confidence), 1),
+    }
+
+
+def gate_reasons(title: str, pillars: Dict[str, PillarResult], blocked_brands: List[str]) -> List[str]:
+    """Why a candidate must not be offered; empty when it passes."""
+    reasons: List[str] = []
+    if radar_common.contains_any(title, blocked_brands):
+        reasons.append("brendli məhsuldur")
+    if not pillars["velocity"].available:
+        reasons.append("satış sürəti datası yoxdur")
+    reasons += [p.reject_reason for p in (pillars["margin"], pillars["saturation"]) if p.reject_reason]
+    return reasons
+
+
+def _blocked_brands(cfg: Dict[str, Any]) -> List[str]:
+    amazon = radar_common.load_radar_config().get("amazon", {})
+    return list(amazon.get("exclude_brands", [])) + list(cfg["final"]["exclude_brands"])
+
+
+def score_clusters(
+    cluster_ids: List[str], *, enrich: bool = False, now: Optional[datetime] = None
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Pillars, final score and reject reasons per cluster. With ``enrich`` missing trend, CJ and
+    1688 data is fetched (paid Apify runs and CJ quota); otherwise local data and caches only.
+    """
+    cfg = load_scoring_config()
+    brands = _blocked_brands(cfg)
+    results = evaluate_clusters(
+        cluster_ids, fetch_trends=enrich, fetch_cj=enrich, fetch_freight=enrich, fetch_1688=enrich, now=now
+    )
+    for r in results.values():
+        r.update(final_score(r["pillars"], cfg))
+        r["reject_reasons"] = gate_reasons(r["title"], r["pillars"], brands)
+    return results
+
+
+def rank_candidates(
+    category: str,
+    *,
+    enrich: int = 0,
+    skip: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    now: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Every cluster of ``category`` ("all" = every category), best first: passing ones before
+    rejected ones, then by ``rank_key``. With ``enrich`` > 0 the best ``enrich`` passing
+    candidates (not matched by ``skip``) get their missing data fetched.
+    """
+    cfg = load_scoring_config()
+    now = now or datetime.now(timezone.utc)
+    window = (now - timedelta(days=float(cfg["velocity"]["window_days"]))).isoformat()
+    sql, params = "SELECT cluster_id FROM clusters WHERE last_seen >= ?", [window]
+    if category and category != "all":
+        sql += " AND category = ?"
+        params.append(category)
+    with radar_history.connect() as conn:
+        ids = [r["cluster_id"] for r in conn.execute(sql, params)]
+
+    def order(r: Dict[str, Any]) -> tuple:
+        return (bool(r["reject_reasons"]), -r["rank_key"], r["cluster_id"])
+
+    results = score_clusters(ids, now=now)
+    if enrich > 0:
+        top = [
+            r["cluster_id"] for r in sorted(results.values(), key=order)
+            if not r["reject_reasons"] and not (skip and skip(r))
+        ][:enrich]
+        results.update(score_clusters(top, enrich=True, now=now))
+    return sorted(results.values(), key=order)
+
+
+def select_candidates(
+    category: str,
+    limit: int = 3,
+    *,
+    excluded: Optional[List[Dict[str, str]]] = None,
+    enrich: int = 0,
+    now: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Up to ``limit`` passing candidates with different head nouns, skipping the ``excluded``
+    (already seen or rejected) ones. Returns fewer rather than filling the gap.
+    """
+    from tools.discovery_pool import is_fuzzy_duplicate  # lazy: opens the pool database
+
+    def seen(r: Dict[str, Any]) -> bool:
+        return bool(excluded) and is_fuzzy_duplicate(r["title"], r["title"], excluded)
+
+    picked: List[Dict[str, Any]] = []
+    heads = set()
+    for r in rank_candidates(category, enrich=enrich, skip=seen, now=now):
+        if len(picked) >= limit:
+            break
+        head = (r["query"].split() or [r["cluster_id"]])[-1].rstrip("s")
+        if r["reject_reasons"] or head in heads or seen(r):
+            continue
+        heads.add(head)
+        picked.append(r)
+    return picked
+
+
+# ──────────────────────────── DAILY ENRICHMENT ───────────────────────────────
+
+def _enrich_state_path() -> Path:
+    return radar_common.RADAR_DATA_DIR / "enrich_state.json"
+
+
+def enrich_category_if_due(category: str, now: Optional[datetime] = None) -> Optional[int]:
+    """
+    Fetch missing trend/CJ/1688 data for the top candidates of ``category``, at most once per
+    UTC day. Returns how many of those top candidates now have a margin, or ``None`` when
+    nothing was run (disabled, category not configured, already done today).
+    """
+    cfg = load_scoring_config()["scheduler"]
+    if not cfg["enabled"] or category not in cfg["categories"]:
+        return None
+    now = now or datetime.now(timezone.utc)
+    today = now.date().isoformat()
+    path = _enrich_state_path()
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    if state.get(category) == today:
+        return None
+    state[category] = today  # recorded first: a failing run must not be paid for again every hour
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+    top = int(cfg["top_per_category"])
+    ranked = rank_candidates(category, enrich=top, now=now)
+    return sum(1 for r in ranked[:top] if r["pillars"]["margin"].available)
+
+
+# ──────────────────────────── CLI ────────────────────────────────────────────
+
+_PILLAR_NAMES = (
+    ("velocity", "Satış sürəti"), ("trend", "Tələb trendi"), ("margin", "Marja"),
+    ("saturation", "Doyma (cərimə)"), ("ads", "Reklam"),
+)
+
+
+def format_candidate(position: int, r: Dict[str, Any], explain: bool) -> str:
+    lines = [
+        f"{position:>2}. bal {r['final']:5.1f} | data əhatəsi {r['confidence']:4.0%} | sıra {r['rank_key']:5.1f} | "
+        f"{r['title'][:70]}"
+    ]
+    if r["reject_reasons"]:
+        lines.append("    RƏDD: " + "; ".join(r["reject_reasons"]))
+    if not explain:
+        return "\n".join(lines)
+    lines.append(f"    sorğu: '{r['query']}'  ({r['cluster_id']})")
+    for key, name in _PILLAR_NAMES:
+        p = r["pillars"][key]
+        if not p.available:
+            lines.append(f"    {name}: data yoxdur")
+            continue
+        flags = [text for on, text in ((p.partial, "natamam"), (p.stale, "köhnə")) if on]
+        lines.append(f"    {name}: {p.score:.1f}" + (f" ({', '.join(flags)})" if flags else ""))
+        for e in p.evidence:
+            lines.append(f"        - [{e['source']}] {e['value']}" + (f"  {e['url']}" if e["url"] else ""))
+    return "\n".join(lines)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Radar namizədlərini qalib məhsul balı ilə sıralayır")
+    parser.add_argument("--category", required=True)
+    parser.add_argument("--top", type=int, default=10)
+    parser.add_argument("--explain", action="store_true", help="hər bölməni sübut linkləri ilə göstər")
+    parser.add_argument("--enrich", type=int, default=0, metavar="N",
+                        help="top N namizəd üçün trend/CJ/1688 datasını çək (ödənişli Apify, CJ kvotası)")
+    args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")  # Windows consoles default to a legacy code page
+
+    ranked = rank_candidates(args.category, enrich=args.enrich)
+    if not ranked:
+        print(f"'{args.category}' üçün radarda təzə namizəd yoxdur: radar skanı lazımdır.")
+        return 1
+    passing = sum(1 for r in ranked if not r["reject_reasons"])
+    print(f"{args.category}: {len(ranked)} namizəd, {passing} gate-lərdən keçir\n")
+    for position, r in enumerate(ranked[:args.top], 1):
+        print(format_candidate(position, r, args.explain))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -28,3 +28,24 @@ AIdrop101/
 # OS / IDE
 .DS_Store
 Thumbs.db
+
+# Radar runtime data (Agent 1): scan snapshots, reports, caches, state
+data/radar/apify_usage.json
+data/radar/*.db
+data/radar/*.db-wal
+data/radar/*.db-shm
+data/radar/amazon/
+data/radar/shopify/
+data/radar/reports/
+data/radar/emails/
+data/radar/enrich_state.json
+data/radar/scheduler_state.json
+data/radar/brand_blocklist.json
+data/radar/worker_health.json
+data/radar/*.lock
+data/cj_token.json
+data/llm_usage.jsonl
+/ecommerce.db
+
+# Next.js build output
+web/.next/

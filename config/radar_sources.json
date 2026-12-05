@@ -395,6 +395,69 @@
       "mystery"
     ]
   },
+  "apify": {
+    "monthly_budget_usd": 20,
+    "movers": {
+      "enabled": false,
+      "actor": "santamaria-automations~amazon-bestsellers-scraper",
+      "max_results": 30,
+      "ttl_hours": 24,
+      "start_usd": 0.001,
+      "per_result_usd": 0.001
+    }
+  },
+  "scoring": {
+    "velocity": {
+      "window_days": 14,
+      "stale_hours": 72
+    },
+    "trend": {
+      "enabled": true,
+      "actor": "apify~google-trends-scraper",
+      "geo": "US",
+      "ttl_hours": 72,
+      "per_result_usd": 0.003,
+      "backup_actor": "unitbytes~google-trends-scraper"
+    },
+    "margin": {
+      "amazon_to_dtc_uplift": 1.5,
+      "default_shipping_usd": 5.0,
+      "min_margin_multiple": 3.0,
+      "max_amazon_price_usd": 60
+    },
+    "source_1688": {
+      "enabled": true,
+      "actor": "crawleast~1688-image-search-scraper",
+      "max_results": 8,
+      "domestic_shipping_usd": 0.5,
+      "agent_fee_pct": 0.08,
+      "import_duty_pct": 0.3,
+      "intl_shipping_usd": 5.0
+    },
+    "saturation": {
+      "block_score": 85,
+      "block_min_stores": 10
+    },
+    "ads": {
+      "enabled": false,
+      "weight": 0.0
+    },
+    "final": {
+      "weights": {
+        "velocity": 0.4,
+        "trend": 0.25,
+        "margin": 0.35
+      },
+      "saturation_weight": 0.5,
+      "stale_confidence_factor": 0.5,
+      "exclude_brands": ["echo dot", "echo show", "echo pop", "fire tv", "fire hd", "blink", "ring doorbell", "jbl", "anker", "soundcore", "roku", "beats", "logitech", "sandisk", "tp-link", "kasa", "airtag", "google nest", "amazon fire", "amazon smart"]
+    },
+    "scheduler": {
+      "enabled": false,
+      "categories": ["electronics", "home", "beauty", "fashion", "kitchen", "fitness", "kids", "pet", "automotive", "outdoor"],
+      "top_per_category": 10
+    }
+  },
   "amazon": {
     "enabled": true,
     "marketplace": "https://www.amazon.com",
@@ -404,15 +467,18 @@
       "beauty",
       "pet-supplies",
       "sporting-goods",
-      "automotive"
+      "automotive",
+      "electronics",
+      "fashion",
+      "toys-and-games"
     ],
     "lists": [
       "bestsellers",
       "new-releases"
     ],
-    "try_movers_and_shakers": true,
+    "try_movers_and_shakers": false,
     "per_request_delay_s": 4.0,
-    "max_requests_per_run": 20,
+    "max_requests_per_run": 30,
     "price_range": [
       8,
       45

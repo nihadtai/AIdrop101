@@ -52,6 +52,55 @@ logger = logging.getLogger(__name__)
 
 # ──────────────────────────── HUMAN APPROVAL NODES ────────────────────────────
 
+_PILLAR_LABELS = (
+    ("velocity", "Sürət"), ("trend", "Trend"), ("margin", "Marja"),
+    ("saturation", "Doyma (cərimə)"), ("ads", "Reklam"),
+)
+_RETAIL_NOTES = {
+    "shopify": "satış qiyməti Shopify-dan",
+    "shopify_catalog": "satış qiyməti oxşar Shopify məhsullarından",
+    "amazon_estimate": "satış qiyməti Amazon qiymətindən təxmindir",
+}
+
+
+def _score_lines(product: Dict[str, Any]) -> List[str]:
+    """Winning score, pillars, margin and evidence links of a radar product, for the approval message."""
+    pillars = product.get("pillars") or {}
+    score = product.get("winning_score")
+    if score is None or not pillars:
+        return ["📊 Bal: data yoxdur"]
+
+    parts = []
+    for key, label in _PILLAR_LABELS:
+        pillar = pillars.get(key) or {}
+        if not pillar.get("available"):
+            parts.append(f"{label}: data yoxdur")
+            continue
+        flags = [text for flag, text in (("partial", "natamam"), ("stale", "köhnə")) if pillar.get(flag)]
+        parts.append(f"{label}: {pillar['score']:.0f}" + (f" ({', '.join(flags)})" if flags else ""))
+    lines = [
+        f"📊 Bal: {score}/100 | data əhatəsi: {product.get('score_confidence') or 0:.0%}",
+        " · ".join(parts),
+    ]
+
+    multiple, retail = product.get("margin_multiple"), product.get("retail_price_usd")
+    landed = product.get("landed_cost_usd")
+    if multiple and retail and landed:
+        cost_note = "maya CJ-dən" if product.get("margin_verified") else "maya 1688 oxşar şəklindən təxmindir"
+        retail_note = _RETAIL_NOTES.get(product.get("retail_source"), "")
+        note = ", ".join(n for n in (cost_note, retail_note) if n)
+        lines.append(f"💰 Marja: satış ${retail:.2f} / maya ${landed:.2f} = {multiple}x ({note})")
+    else:
+        lines.append("💰 Marja: data yoxdur")
+
+    # one link per kind of proof: ranking list, search trend, supplier
+    for key, pick in (("velocity", 0), ("trend", 0), ("margin", -1)):
+        evidence = (pillars.get(key) or {}).get("evidence") or []
+        if evidence and evidence[pick].get("url"):
+            lines.append(f"🔗 {evidence[pick].get('source', key)}: {evidence[pick]['url']}")
+    return lines
+
+
 def human_approval_product(state: ECommerceState) -> dict:
     """Interrupt the graph so a human can review the 3 discovered winning products and pick one."""
     products = state.get("products", [])
@@ -65,17 +114,18 @@ def human_approval_product(state: ECommerceState) -> dict:
         what_it_does = product.get("what_it_does", product.get("description", "Məlumat yoxdur"))
         wow_factor = product.get("wow_factor", "Məlumat yoxdur")
         image_url = product.get("image_url", "")
-        video_ad_url = product.get("video_ad_url", "")
+        video_ad_url = product.get("video_ad_url") or product.get("tiktok_search_url") or ""
         product_summaries.append(
             f"**{i}. {name}**\n"
             f"   ⚙️ {what_it_does}\n"
             f"   ✨ Wow: {wow_factor}\n"
-            f"   🖼️ Şəkil: {image_url}\n"
+            + "".join(f"   {line}\n" for line in _score_lines(product))
+            + f"   🖼️ Şəkil: {image_url}\n"
             f"   🎥 Video: {video_ad_url}"
         )
 
     message = (
-        "🔍 **1-ci Agent: 3 Uğurlu Məhsul Tapıldı!**\n\n"
+        f"🔍 **1-ci Agent: {len(product_summaries)} Namizəd Məhsul Tapıldı!**\n\n"
         + "\n\n".join(product_summaries)
         + "\n\n"
         "👉 **Qərarınız:** Məhsullardan birini seçmək üçün **approved** (təsdiq), hamısını rədd edib yeni axtarış üçün **rejected** (rədd) seçin."

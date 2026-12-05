@@ -176,7 +176,12 @@ def _sync_pool_to_json_file() -> None:
         logger.debug(f"discovered_history.json sync note: {exc}")
 
 
-def save_discovered_to_pool(products: List[Dict[str, Any]], category: str = "all") -> int:
+def sync_history_json() -> None:
+    """Public: rewrite data/discovered_history.json once (use after batched sync_json=False writes)."""
+    _sync_pool_to_json_file()
+
+
+def save_discovered_to_pool(products: List[Dict[str, Any]], category: str = "all", sync_json: bool = True) -> int:
     """Save newly discovered products into the shared multi-tenant pool."""
     if not products:
         return 0
@@ -201,11 +206,14 @@ def save_discovered_to_pool(products: List[Dict[str, Any]], category: str = "all
                 (fp, cat_norm, name, en_name, json.dumps(p, ensure_ascii=False), now_iso),
             )
             saved += 1
-    _sync_pool_to_json_file()
+    if sync_json:
+        _sync_pool_to_json_file()
     return saved
 
 
-def mark_products_for_user(user_id: str, products: List[Dict[str, Any]], status: str = "seen") -> None:
+def mark_products_for_user(
+    user_id: str, products: List[Dict[str, Any]], status: str = "seen", sync_json: bool = True
+) -> None:
     """Record that user_id has seen, rejected, or approved specific products so they never repeat for this user."""
     uid = (user_id or "default_user").strip()
     if not products:
@@ -234,7 +242,8 @@ def mark_products_for_user(user_id: str, products: List[Dict[str, Any]], status:
                 """,
                 (uid, fp, name, en_name, status, now_iso),
             )
-    _sync_pool_to_json_file()
+    if sync_json:
+        _sync_pool_to_json_file()
 
 
 def get_user_excluded_items(user_id: str, extra_rejected: Optional[List[str]] = None) -> List[Dict[str, str]]:
@@ -245,12 +254,13 @@ def get_user_excluded_items(user_id: str, extra_rejected: Optional[List[str]] = 
 
     with _get_conn() as conn:
         rows = conn.execute(
-            "SELECT fingerprint, name, english_name FROM user_product_history WHERE user_id = ? ORDER BY seen_at DESC LIMIT 120",
+            "SELECT fingerprint, name, english_name, status FROM user_product_history WHERE user_id = ? "
+            "ORDER BY CASE status WHEN 'rejected' THEN 0 ELSE 1 END, seen_at DESC LIMIT 120",
             (uid,),
         ).fetchall()
         for r in rows:
             seen_fps.add(r["fingerprint"])
-            items.append({"name": r["name"], "english_name": r["english_name"]})
+            items.append({"name": r["name"], "english_name": r["english_name"], "status": r["status"]})
 
     for raw in extra_rejected or []:
         s = str(raw or "").strip()

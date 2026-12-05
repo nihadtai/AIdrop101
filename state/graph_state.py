@@ -28,9 +28,10 @@ class ECommerceState(TypedDict):
     # Current execution phase (e.g., 'product_research', 'store_creation')
     current_phase: str
     
-    # User-selected product category & tenant/user identifier
+    # User-selected product category, target market country & tenant/user identifier
     category: str
     user_id: Optional[str]
+    target_country: Optional[str]
     
     # Products and Sourcing
     products: List[Dict[str, Any]]

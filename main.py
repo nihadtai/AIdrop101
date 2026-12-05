@@ -43,7 +43,6 @@ from tools.trend_tools import (
     search_tiktok_trends,
     search_google_trends,
     search_amazon_bestsellers,
-    search_meta_ad_library,
 )
 from tools.sourcing_tools import (
     search_1688_products,
@@ -115,12 +114,7 @@ def build_tools_map() -> dict[str, list]:
     Each function needs: type-annotated params + docstring + returns str.
     """
     return {
-        "product_research": [
-            search_tiktok_trends,
-            search_google_trends,
-            search_amazon_bestsellers,
-            search_meta_ad_library,
-        ],
+        "product_research": [],  # candidates come from the radar score, not from tools
         "market_research": [
             search_google_trends,
             search_amazon_bestsellers,
@@ -161,6 +155,7 @@ def make_initial_state(start_phase: str = "product_research") -> dict:
     return {
         "current_phase": start_phase,
         "category": "",
+        "target_country": "US",
         "products": [],
         "selected_product": None,
         "rejected_products": [],

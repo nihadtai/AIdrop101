@@ -998,7 +998,7 @@
         <section class="hero-section">
             <div class="hero-pill">
                 <span>🟢</span>
-                <span data-i18n="hero_badge">6 Avtonom AI Agent • Real CJ API 2.0 & Shopify Webhook • 0 Apify Xərci</span>
+                <span data-i18n="hero_badge">6 Avtonom AI Agent • Real CJ API 2.0 & Shopify Webhook</span>
             </div>
             <h2 class="hero-title" data-i18n="hero_title">
                 Məhsul Axtarışından Sifariş İcrasına Qədər Tam Avtonom E-Ticarət SaaS Platforması
@@ -1904,7 +1904,8 @@
                                     card.onmouseout = () => { card.style.borderColor = '#2d2d50'; card.style.transform = 'translateY(0)'; card.style.boxShadow = 'none'; };
 
                                     const imgUrl = p.image_url || buildProductPlaceholderSvg(p.name || '');
-                                    const videoUrl = p.video_ad_url || '';
+                                    const directVideoUrl = (p.video_ad_url && !p.video_ad_url.includes('/search')) ? p.video_ad_url : '';
+                                    const tiktokLinkUrl = directVideoUrl || p.tiktok_search_url || p.video_ad_url || '';
                                     const metaAdsUrl = buildMetaAdsUrl(p);
 
                                     card.innerHTML = `
@@ -1922,10 +1923,11 @@
                                                 <div style="font-size: 11px; color: #ffd166; font-weight: 700; margin-bottom: 3px;">💡 "WOW" FAKTORU:</div>
                                                 <div style="font-size: 13px; color: #fff; line-height: 1.4;">${escapeHTML(p.wow_factor || '')}</div>
                                             </div>
+                                            ${scoreCardHtml(p)}
                                             <div style="display: flex; gap: 8px; margin-bottom: 12px;">
-                                                ${videoUrl ? `<a href="${escapeHTML(videoUrl)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" style="flex: 1; display: flex; align-items: center; justify-content: center; gap: 5px; background: #1c1c38; color: #00d2ff; padding: 8px 10px; border-radius: 8px; text-decoration: none; border: 1px solid #3d3d72; font-size: 12px; transition: all 0.2s;" onmouseover="this.style.borderColor='#00d2ff'" onmouseout="this.style.borderColor='#3d3d72'">
-                                                    <span>▶️</span>
-                                                    <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">TikTok-da Bax</span>
+                                                ${tiktokLinkUrl ? `<a href="${escapeHTML(tiktokLinkUrl)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" style="flex: 1; display: flex; align-items: center; justify-content: center; gap: 5px; background: #1c1c38; color: #00d2ff; padding: 8px 10px; border-radius: 8px; text-decoration: none; border: 1px solid #3d3d72; font-size: 12px; transition: all 0.2s;" onmouseover="this.style.borderColor='#00d2ff'" onmouseout="this.style.borderColor='#3d3d72'">
+                                                    <span>${directVideoUrl ? '▶️' : '🔍'}</span>
+                                                    <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${directVideoUrl ? 'TikTok-da Bax' : 'TikTok Axtarışı'}</span>
                                                 </a>` : ''}
                                                 <a href="${escapeHTML(metaAdsUrl)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" style="flex: 1; display: flex; align-items: center; justify-content: center; gap: 5px; background: #172342; color: #7cb3ff; padding: 8px 10px; border-radius: 8px; text-decoration: none; border: 1px solid #2b4c8c; font-size: 12px; font-weight: 600; transition: all 0.2s;" onmouseover="this.style.borderColor='#7cb3ff'" onmouseout="this.style.borderColor='#2b4c8c'">
                                                     <span>📢</span>
@@ -3962,11 +3964,11 @@
                                     <p style="color: #fff; font-size: 14px; margin-top: 4px; line-height: 1.4;">${escapeHTML(p.wow_factor || '')}</p>
                                 </div>
                                 <div style="display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-top: 14px; border-top: 1px solid #2a2a4a; padding-top: 12px;">
-                                    ${p.video_ad_url ? `<a href="${escapeHTML(p.video_ad_url)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary" style="text-decoration: none; padding: 8px 16px; font-size: 13px;">🎥 Reklam Videosuna Bax (${escapeHTML(p.platform_source || 'Sosial Media')})</a>` : ''}
+                                    ${(p.video_ad_url || p.tiktok_search_url) ? `<a href="${escapeHTML(p.video_ad_url || p.tiktok_search_url)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary" style="text-decoration: none; padding: 8px 16px; font-size: 13px;">${(p.video_ad_url && !p.video_ad_url.includes('/search')) ? '🎥 Reklam Videosuna Bax' : '🔍 TikTok Axtarışı'} (${escapeHTML(p.platform_source || 'Sosial Media')})</a>` : ''}
                                     <a href="${escapeHTML(metaAdsUrl)}" target="_blank" rel="noopener noreferrer" class="btn" style="text-decoration: none; padding: 8px 16px; font-size: 13px; background: #172342; color: #7cb3ff; border: 1px solid #2b4c8c; border-radius: 8px; font-weight: 600;">📢 Meta Reklamları</a>
-                                    <span style="font-size: 13px; color: #8892b0;">Trend: <strong style="color:#fff;">${p.trend_score || 9}/10</strong></span>
-                                    <span style="font-size: 13px; color: #8892b0;">Viral: <strong style="color:#fff;">${p.viral_potential || 9}/10</strong></span>
-                                    <span style="font-size: 13px; color: var(--success);">Marja: <strong>${p.estimated_margin_multiplier || 3.5}x</strong></span>
+                                    <span style="font-size: 13px; color: #8892b0;">Bal: <strong style="color:#fff;">${p.winning_score != null ? escapeHTML(String(p.winning_score)) + '/100' : 'data yoxdur'}</strong></span>
+                                    <span style="font-size: 13px; color: #8892b0;">Data əhatəsi: <strong style="color:#fff;">${p.score_confidence != null ? Math.round(p.score_confidence * 100) + '%' : 'data yoxdur'}</strong></span>
+                                    <span style="font-size: 13px; color: var(--success);">Marja: <strong>${p.margin_multiple ? escapeHTML(String(p.margin_multiple)) + 'x' + (p.margin_verified ? '' : ' (təxmini)') : 'data yoxdur'}</strong></span>
                                 </div>
                             </div>
                         </div>
@@ -4247,6 +4249,41 @@
             if (!imgEl || imgEl.dataset.fallbackApplied) return;
             imgEl.dataset.fallbackApplied = '1';
             imgEl.src = buildProductPlaceholderSvg(imgEl.getAttribute('alt') || '');
+        }
+
+        // Winning score, pillars, margin and evidence links of a radar product (values come from the backend).
+        function scoreCardHtml(p) {
+            const box = 'background: #131329; border: 1px solid #2d2d50; border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; font-size: 12px; color: #c9c9e8;';
+            if (p.winning_score == null || !p.pillars) {
+                return `<div style="${box}">📊 Bal: data yoxdur</div>`;
+            }
+            const row = (label, value) => `<div style="display: flex; justify-content: space-between; gap: 8px; padding: 1px 0;"><span style="color: #8892b0;">${label}</span><span style="text-align: right;">${value}</span></div>`;
+            const labels = [['velocity', 'Satış sürəti'], ['trend', 'Tələb trendi'], ['margin', 'Marja balı'], ['saturation', 'Doyma (cərimə)'], ['ads', 'Reklam']];
+            const pillarRows = labels.map(([key, label]) => {
+                const s = p.pillars[key] || {};
+                if (!s.available) return row(label, 'data yoxdur');
+                const flags = [s.partial ? 'natamam' : '', s.stale ? 'köhnə' : ''].filter(Boolean).join(', ');
+                return row(label, `${Math.round(s.score)}${flags ? ` <span style="color: #ffd166;">(${flags})</span>` : ''}`);
+            }).join('');
+            const hasMargin = p.margin_multiple && p.retail_price_usd != null && p.landed_cost_usd != null;
+            const margin = hasMargin
+                ? `$${Number(p.retail_price_usd).toFixed(2)} / $${Number(p.landed_cost_usd).toFixed(2)} = <strong style="color: var(--success);">${escapeHTML(String(p.margin_multiple))}x</strong>${p.margin_verified ? '' : ' (təxmini)'}`
+                : 'data yoxdur';
+            const links = [['velocity', 0], ['trend', 0], ['margin', -1]].map(([key, pick]) => {
+                const evidence = (p.pillars[key] || {}).evidence || [];
+                const e = evidence.length ? evidence[pick < 0 ? evidence.length - 1 : pick] : null;
+                if (!e || !/^https?:\/\//i.test(e.url || '')) return '';
+                return `<a href="${escapeHTML(e.url)}" title="${escapeHTML(e.value || '')}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" style="color: #7cb3ff; margin-right: 10px;">${escapeHTML(e.source || key)}</a>`;
+            }).join('');
+            return `<div style="${box}">
+                <div style="display: flex; justify-content: space-between; margin-bottom: 6px;">
+                    <strong style="color: #fff; font-size: 14px;">📊 ${escapeHTML(String(p.winning_score))}/100</strong>
+                    <span style="color: #8892b0;">data əhatəsi ${Math.round((p.score_confidence || 0) * 100)}%</span>
+                </div>
+                ${pillarRows}
+                ${row('Satış / maya', margin)}
+                ${links ? `<div style="margin-top: 6px;">🔗 ${links}</div>` : ''}
+            </div>`;
         }
 
         function buildMetaAdsUrl(p) {
@@ -5590,7 +5627,7 @@
                 nav_social: "5-ci Agent: Sosial Studio",
                 nav_settings: "API & Domen Ayarları",
                 status_idle: "Gözləyir",
-                hero_badge: "6 Avtonom AI Agent • Real CJ API 2.0 & Shopify Webhook • 0 Apify Xərci",
+                hero_badge: "6 Avtonom AI Agent • Real CJ API 2.0 & Shopify Webhook",
                 hero_title: "Məhsul Axtarışından Sifariş İcrasına Qədər Tam Avtonom E-Ticarət SaaS Platforması",
                 hero_subtitle: "172 DTC Shopify mağazasını və Amazon trendlərini 24/7 izləyin, 64-bit vizual dHash ilə ən ucuz CJ/1688 tədarükçüsünü tapın, mağazanı qurun, AI UGC video reklamlar yaradın və sifarişləri avtomatik icra edin.",
                 hero_cta_primary: "İdarəetmə Panelini Aç (Workspace)",
@@ -5642,7 +5679,7 @@
                 nav_social: "Agent 5: Social Studio",
                 nav_settings: "API & Domain Settings",
                 status_idle: "Idle",
-                hero_badge: "6 Autonomous AI Agents • Real CJ API 2.0 & Shopify Webhook • Zero Apify Cost",
+                hero_badge: "6 Autonomous AI Agents • Real CJ API 2.0 & Shopify Webhook",
                 hero_title: "End-to-End Autonomous E-Commerce SaaS — From Viral Discovery to Auto-Fulfillment",
                 hero_subtitle: "Track 172 DTC Shopify stores & Amazon movers 24/7, match factories via 64-bit visual dHash, build stores, render AI UGC video ads, and auto-fulfill paid Shopify orders.",
                 hero_cta_primary: "Launch SaaS Workspace",

@@ -66,7 +66,9 @@ class Settings(BaseSettings):
     anthropic_api_key: Optional[str] = None
     google_api_key: Optional[str] = None
     gemini_api_key: Optional[str] = Field(default=None, validation_alias="GOOGLE_API_KEY")
-    
+    # Gemini Google Search Grounding needs a billing-enabled API key; keep it off until billing is connected.
+    gemini_search_grounding_enabled: bool = Field(default=False, validation_alias="GEMINI_SEARCH_GROUNDING")
+
     # Creative & AI UGC API Keys (loaded exclusively from .env)
     elevenlabs_api_key: Optional[str] = Field(
         default=None,
@@ -81,6 +83,9 @@ class Settings(BaseSettings):
     shotstack_api_key: Optional[str] = Field(default=None, validation_alias="SHOTSTACK_API_KEY")
     creatomate_api_key: Optional[str] = Field(default=None, validation_alias="CREATOMATE_API_KEY")
     
+    # Apify (Amazon Movers & Shakers actor)
+    apify_token: Optional[str] = Field(default=None, validation_alias="APIFY_TOKEN")
+
     # RapidAPI TikTok & Self-Hosted Postiz
     rapidapi_key: Optional[str] = None  # set RAPIDAPI_KEY in .env
     rapidapi_tiktok_host: Optional[str] = "tiktok239.p.rapidapi.com"
