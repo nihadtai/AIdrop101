@@ -409,6 +409,7 @@ class ProductResearchAgent(BaseAgent):
             model=model,
             tools=tools,
             use_google_search=False,
+            thinking_level="minimal",  # copy writing from given facts: no reasoning to pay for
         )
 
     async def _write_copy(self, candidates: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:

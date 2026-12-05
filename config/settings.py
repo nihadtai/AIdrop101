@@ -68,6 +68,8 @@ class Settings(BaseSettings):
     gemini_api_key: Optional[str] = Field(default=None, validation_alias="GOOGLE_API_KEY")
     # Gemini Google Search Grounding needs a billing-enabled API key; keep it off until billing is connected.
     gemini_search_grounding_enabled: bool = Field(default=False, validation_alias="GEMINI_SEARCH_GROUNDING")
+    # comma-separated models tried after an agent's own model (agents/base.py DEFAULT_FALLBACK_MODELS when unset)
+    gemini_fallback_models: Optional[str] = Field(default=None, validation_alias="GEMINI_FALLBACK_MODELS")
 
     # Creative & AI UGC API Keys (loaded exclusively from .env)
     elevenlabs_api_key: Optional[str] = Field(

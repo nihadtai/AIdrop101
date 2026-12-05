@@ -109,6 +109,49 @@ def account_usage(force: bool = False) -> Optional[Dict[str, Any]]:
         return dict(usage)
 
 
+def account_plan() -> Optional[str]:
+    """The Apify plan id ("FREE", "STARTER", ...) or ``None`` without a token or on error."""
+    token = get_token()
+    if not token:
+        return None
+    try:
+        resp = httpx.get(f"{API_BASE}/users/me", headers=_headers(token), timeout=15)
+        resp.raise_for_status()
+        plan = (resp.json().get("data") or {}).get("plan") or {}
+    except (httpx.HTTPError, ValueError) as e:
+        logger.warning(f"Apify plan not available: {e}")
+        return None
+    return str(plan.get("id") or "") or None
+
+
+def connection_check() -> Dict[str, Any]:
+    """For the settings page: ``{"ok", "message", ...}`` with the plan and this cycle's spending."""
+    if not get_token():
+        return {"ok": False, "message": "APIFY_TOKEN əskikdir."}
+    account = account_usage(force=True)
+    status = budget_status()
+    if account is None:
+        return {"ok": False, "message": (
+            "Apify hesabı cavab vermədi (token səhv ola bilər). "
+            f"Lokal jurnal: ${status['used_usd']:.2f} / ${status['budget_usd']:.2f}."
+        ), **status}
+    plan = account_plan()
+    message = (
+        f"Apify planı: {plan or 'naməlum'} · bu dövr ${status['used_usd']:.2f} / ${status['budget_usd']:.2f} "
+        f"(ehtiyat ${status['reserve_usd']:.2f})"
+    )
+    if status.get("cycle_start"):
+        message += f" · dövr {status['cycle_start']} – {status['cycle_end']}"
+    spent = status.get("by_purpose") or {}
+    caps = [
+        f"{name} ${float(spent.get(name, 0.0)):.2f}/${float(cap):.2f}"
+        for name, cap in (status.get("purpose_caps") or {}).items() if not str(name).startswith("_")
+    ]
+    if caps:
+        message += " · " + ", ".join(caps)
+    return {"ok": True, "message": message, "plan": plan, **status}
+
+
 def _add_to_cached_usage(usd: float) -> None:
     """Runs between two account refreshes still count against the budget."""
     with _ACCOUNT_LOCK:

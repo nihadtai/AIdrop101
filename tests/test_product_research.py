@@ -332,3 +332,83 @@ def test_grounding_429_starts_cooldown_then_recovers(reset_gate, monkeypatch):
     models.configs.clear()
     asyncio.run(agent._call_gemini_once("p", "s", None, True))
     assert models.configs[0].tools  # cooldown over → search tried again
+
+
+# ── thinking level, fallback models and the usage log (agents/base.py) ───────
+
+import agents.base as base
+
+
+class _ScriptedModels:
+    """Records (model, config) per call; ``fail(model, config)`` returns an error text or None."""
+
+    def __init__(self, fail=lambda model, config: None, usage=None):
+        self.calls: list = []
+        self.fail, self.usage = fail, usage
+
+    async def generate_content(self, model, contents, config):
+        self.calls.append((model, config))
+        error = self.fail(model, config)
+        if error:
+            raise RuntimeError(error)
+        return SimpleNamespace(text="[]", candidates=[], usage_metadata=self.usage)
+
+
+def _plain_agent(models, **kw):
+    return _Agent(client=SimpleNamespace(aio=SimpleNamespace(models=models)), **kw)
+
+
+@pytest.fixture
+def usage_log(tmp_path, monkeypatch):
+    monkeypatch.setattr(base, "LLM_USAGE_PATH", tmp_path / "llm_usage.jsonl")
+    monkeypatch.setattr(base, "fallback_models", lambda default=base.DEFAULT_FALLBACK_MODELS: list(default))
+    return tmp_path / "llm_usage.jsonl"
+
+
+def test_thinking_level_is_opt_in_and_for_gemini_3_only(usage_log):
+    models = _ScriptedModels()
+    asyncio.run(_plain_agent(models, model="gemini-3.5-flash-lite")._call_gemini_once("p", "s"))
+    assert models.calls[0][1].thinking_config is None  # other agents keep the model default
+
+    agent = pr.ProductResearchAgent(client=SimpleNamespace(aio=SimpleNamespace(models=models)))
+    asyncio.run(agent._call_gemini_once("p", "s"))
+    assert models.calls[-1][1].thinking_config.thinking_level == "MINIMAL"
+    assert agent._thinking_config("gemini-flash-lite-latest") is None
+
+
+def test_a_model_that_refuses_the_level_is_asked_again_without_it(usage_log):
+    models = _ScriptedModels(fail=lambda m, c: "400 INVALID_ARGUMENT: thinking_level is not supported" if c.thinking_config else None)
+    asyncio.run(_plain_agent(models, model="gemini-3.5-flash-lite", thinking_level="minimal")._call_gemini_once("p", "s"))
+    assert [(m, c.thinking_config is None) for m, c in models.calls] == [
+        ("gemini-3.5-flash-lite", False), ("gemini-3.5-flash-lite", True)
+    ]
+
+
+def test_fallback_models_come_from_the_setting(monkeypatch, tmp_path):
+    import config.settings as settings
+
+    monkeypatch.setattr(base, "LLM_USAGE_PATH", tmp_path / "llm_usage.jsonl")
+    monkeypatch.setattr(settings, "get_settings", lambda: SimpleNamespace(gemini_fallback_models=" gemini-a, ,gemini-b "))
+    assert base.fallback_models() == ["gemini-a", "gemini-b"]
+    models = _ScriptedModels(fail=lambda m, c: "503 UNAVAILABLE")
+    with pytest.raises(RuntimeError):
+        asyncio.run(_plain_agent(models, model="gemini-main")._call_gemini_once("p", "s"))
+    assert [m for m, _ in models.calls] == ["gemini-main", "gemini-a", "gemini-b"]
+
+    monkeypatch.setattr(settings, "get_settings", lambda: SimpleNamespace(gemini_fallback_models=None))
+    assert base.fallback_models() == list(base.DEFAULT_FALLBACK_MODELS)
+    assert "gemini-3.1-flash-lite" in base.DEFAULT_FALLBACK_MODELS  # GA, not the preview
+    assert base.fallback_models(base.TOOLS_FALLBACK_MODELS) == list(base.TOOLS_FALLBACK_MODELS)
+
+
+def test_token_usage_is_logged(usage_log):
+    usage = SimpleNamespace(prompt_token_count=120, candidates_token_count=80, thoughts_token_count=0, total_token_count=200)
+    asyncio.run(_plain_agent(_ScriptedModels(usage=usage), name="ProductResearchAgent", model="gemini-x")._call_gemini_once("p", "s"))
+    row = json.loads(usage_log.read_text(encoding="utf-8").strip())
+    assert row["agent"] == "ProductResearchAgent" and row["model"] == "gemini-x"
+    assert (row["prompt_tokens"], row["output_tokens"], row["thinking_tokens"], row["total_tokens"]) == (120, 80, 0, 200)
+
+
+def test_missing_models_lists_what_the_key_cannot_use():
+    client = SimpleNamespace(models=SimpleNamespace(list=lambda: [SimpleNamespace(name="models/gemini-a")]))
+    assert base.missing_models(client, ["gemini-a", "gemini-b", "gemini-b"]) == ["gemini-b"]

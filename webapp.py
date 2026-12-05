@@ -2156,7 +2156,7 @@ SAAS_INTEGRATION_KEYS = [
     {"key": "ALIEXPRESS_APP_SECRET", "group": "sourcing", "label": "AliExpress Dropshipping App Secret", "secret": True},
     {"key": "ALIEXPRESS_ACCESS_TOKEN", "group": "sourcing", "label": "AliExpress OAuth Access Token", "secret": True},
     {"key": "CJ_API_KEY", "group": "sourcing", "label": "CJ Dropshipping API 2.0 Key", "secret": True},
-    {"key": "APIFY_TOKEN", "group": "sourcing", "label": "Apify API Token (Amazon Movers & Shakers)", "secret": True},
+    {"key": "APIFY_TOKEN", "group": "sourcing", "label": "Apify (Google Trends, 1688, Movers)", "secret": True},
     {"key": "HYPERSKU_API_KEY", "group": "sourcing", "label": "HyperSKU / 3PL Agent API Key (1688 -> YunExpress)", "secret": True},
     {"key": "SOURCINBOX_WEBHOOK_URL", "group": "sourcing", "label": "3PL Agent Webhook URL (SourcinBox / Özəl 3PL)", "secret": False},
     {"key": "SHOPIFY_STORE_URL", "group": "shopify", "label": "Shopify Store Domain", "secret": False},
@@ -2364,9 +2364,26 @@ async def api_test_integration(req: IntegrationTestRequest):
 
     if prov == "gemini":
         gkey = os.getenv("GOOGLE_API_KEY") or ""
-        if _is_key_configured(gkey):
-            return {"ok": True, "provider": "gemini", "message": "Google Gemini AI açarı aktivdir və hazırdır."}
-        return {"ok": False, "provider": "gemini", "message": "GOOGLE_API_KEY əskikdir."}
+        if not _is_key_configured(gkey):
+            return {"ok": False, "provider": "gemini", "message": "GOOGLE_API_KEY əskikdir."}
+        from agents.base import fallback_models, missing_models
+
+        main_model = get_settings().llm.model
+        try:  # one free models.list call: are the main model and the fallbacks usable with this key?
+            client = create_gemini_client(get_settings())
+            missing = await asyncio.to_thread(missing_models, client, [main_model, *fallback_models()])
+        except Exception as e:
+            return {"ok": False, "provider": "gemini", "message": f"Gemini açarı yoxlanmadı: {str(e)[:160]}"}
+        if main_model in missing:
+            return {"ok": False, "provider": "gemini", "message": f"Əsas model {main_model} bu açarla əlçatan deyil."}
+        note = f"əlçatan olmayan ehtiyat modellər: {', '.join(missing)}" if missing else "bütün ehtiyat modellər əlçatandır"
+        return {"ok": True, "provider": "gemini", "message": f"Gemini açarı aktivdir: əsas model {main_model}, {note}."}
+
+    if prov == "apify":
+        from tools.apify_adapter import connection_check
+
+        res = await asyncio.to_thread(connection_check)
+        return {"ok": res["ok"], "provider": "apify", "message": res["message"]}
 
     return {"ok": False, "provider": prov, "message": "Naməlum inteqrasiya provayderi."}
 

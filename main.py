@@ -295,7 +295,7 @@ def parse_args():
         "--model",
         type=str,
         default=None,
-        help="Override the Gemini model (default: gemini-3.8-flash)",
+        help=f"Override the Gemini model (default: {get_settings().llm.model}, from config/settings.py)",
     )
     parser.add_argument(
         "--dry-run",

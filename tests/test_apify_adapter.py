@@ -49,6 +49,8 @@ def apify(tmp_path, monkeypatch):
 
     def fake_get(url, params=None, headers=None, timeout=None):
         assert headers == {"Authorization": "Bearer tok"}
+        if url.endswith("/users/me"):
+            return FakeResponse({"data": {"plan": {"id": "FREE"}}})
         if url.endswith("/users/me/limits"):
             if not state["limits_ok"]:
                 raise httpx.ConnectError("down")
@@ -153,3 +155,18 @@ def test_no_token_means_no_run(apify, monkeypatch):
     monkeypatch.setattr(aa, "get_token", lambda: "")
     with pytest.raises(aa.ApifyError, match="APIFY_TOKEN"):
         _run()
+
+
+def test_connection_check_shows_the_plan_the_cycle_and_the_caps(apify, monkeypatch):
+    res = aa.connection_check()
+    assert res["ok"] and res["plan"] == "FREE"
+    assert "Apify planı: FREE · bu dövr $0.50 / $5.00 (ehtiyat $0.50)" in res["message"]
+    assert "dövr 2026-11-06 – 2026-12-05" in res["message"] and "1688 $0.00/$3.00" in res["message"]
+
+    apify["limits_ok"] = False  # wrong token or API down: the local ledger is shown, not ok
+    monkeypatch.setattr(aa, "_account_cache", {"at": 0.0, "data": None})
+    res = aa.connection_check()
+    assert not res["ok"] and "cavab vermədi" in res["message"]
+
+    monkeypatch.setattr(aa, "get_token", lambda: "")
+    assert aa.connection_check() == {"ok": False, "message": "APIFY_TOKEN əskikdir."}

@@ -454,6 +454,7 @@
       ]
     },
     "ads": {
+      "_comment": "Off: no ads data source is connected yet, so the pillar shows 'data yoxdur' and does not count. To use it, connect a source in ads_pillar (tools/winning_score.py), then set enabled true and a weight; the other weights are renormalised.",
       "enabled": false,
       "weight": 0.0
     },

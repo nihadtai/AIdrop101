@@ -1,13 +1,74 @@
 import abc
 import asyncio
+import json
 import logging
+import threading
 import time
-from typing import Any, List, Optional
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
 from tenacity import retry, stop_after_attempt, wait_exponential
 from google import genai
 from google.genai import types
 
 logger = logging.getLogger(__name__)
+
+# Tried in order after the agent's own model; GEMINI_FALLBACK_MODELS (comma separated) replaces it.
+DEFAULT_FALLBACK_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.8-flash",
+)
+TOOLS_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash")
+
+# One JSON line per successful Gemini call: agent, model and tokens (prompt, output, thinking).
+LLM_USAGE_PATH = Path(__file__).resolve().parent.parent / "data" / "llm_usage.jsonl"
+_USAGE_LOCK = threading.Lock()
+
+
+def fallback_models(default: Sequence[str] = DEFAULT_FALLBACK_MODELS) -> List[str]:
+    """The fallback models: GEMINI_FALLBACK_MODELS from .env when set, otherwise ``default``."""
+    try:
+        from config.settings import get_settings
+
+        configured = get_settings().gemini_fallback_models or ""
+    except Exception:
+        configured = ""
+    names = [m.strip() for m in configured.split(",") if m.strip()]
+    return names or list(default)
+
+
+def missing_models(client: genai.Client, names: Sequence[str]) -> List[str]:
+    """The ``names`` the API key cannot use (one models.list call, free)."""
+    available = {str(m.name).removeprefix("models/") for m in client.models.list()}
+    return [n for n in dict.fromkeys(names) if n not in available]
+
+
+def record_llm_usage(agent: str, model: str, response: Any, *, search: bool = False) -> None:
+    """Append the call's token counts to LLM_USAGE_PATH; never raises into the call."""
+    usage = getattr(response, "usage_metadata", None)
+    if usage is None:
+        return
+    row = {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "agent": agent,
+        "model": model,
+        "prompt_tokens": getattr(usage, "prompt_token_count", None) or 0,
+        "output_tokens": getattr(usage, "candidates_token_count", None) or 0,
+        "thinking_tokens": getattr(usage, "thoughts_token_count", None) or 0,
+        "total_tokens": getattr(usage, "total_token_count", None) or 0,
+        "search": search,
+    }
+    try:
+        with _USAGE_LOCK:
+            LLM_USAGE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with LLM_USAGE_PATH.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+    except OSError as e:
+        logger.debug(f"LLM usage not recorded: {e}")
 
 
 class BaseAgent(abc.ABC):
@@ -24,6 +85,7 @@ class BaseAgent(abc.ABC):
         temperature: float = 0.7,
         max_output_tokens: int = 8192,
         use_google_search: bool = False,
+        thinking_level: str | None = None,
     ):
         self.name = name
         self.role = role
@@ -34,7 +96,15 @@ class BaseAgent(abc.ABC):
         self.temperature = temperature
         self.max_output_tokens = max_output_tokens
         self.use_google_search = use_google_search
+        # opt-in, e.g. "minimal" for plain copy writing; sent to gemini-3* models only, the
+        # others (and agents that leave it unset) keep the model's default thinking
+        self.thinking_level = (thinking_level or "").strip().upper() or None
         self.last_grounding_info: dict = {"queries": [], "sources": []}
+
+    def _thinking_config(self, model: str) -> Optional[types.ThinkingConfig]:
+        if not self.thinking_level or not model.startswith("gemini-3"):
+            return None
+        return types.ThinkingConfig(thinking_level=self.thinking_level)
 
     @abc.abstractmethod
     async def run(self, state: dict) -> dict:
@@ -116,17 +186,7 @@ class BaseAgent(abc.ABC):
         enable_search = self.use_google_search if use_google_search is None else use_google_search
         self.last_grounding_info = {"queries": [], "sources": []}
 
-        candidate_models = [self.model]
-        for fallback in [
-            "gemini-3.5-flash-lite",
-            "gemini-flash-lite-latest",
-            "gemini-3-flash-preview",
-            "gemini-3.1-flash-lite-preview",
-            "gemini-3.5-flash",
-            "gemini-3.8-flash",
-        ]:
-            if fallback not in candidate_models:
-                candidate_models.append(fallback)
+        candidate_models = list(dict.fromkeys([self.model, *fallback_models()]))
 
         base_config_kwargs = {
             "system_instruction": system_instruction,
@@ -161,15 +221,22 @@ class BaseAgent(abc.ABC):
                 logger.info("🔍 [Google Search Grounding] Aktivdir — Gemini canlı Google axtarışı ilə cavab hazırlayır...")
 
             quota_aborted_search = False
+            thinking_refused = False
             for current_model in candidate_models:
                 max_attempts = 1 if with_search else 2
-                for attempt in range(max_attempts):
+                attempt = 0
+                while attempt < max_attempts:
+                    model_kwargs = dict(config_kwargs)
+                    thinking = None if thinking_refused else self._thinking_config(current_model)
+                    if thinking:
+                        model_kwargs["thinking_config"] = thinking
                     try:
                         response = await self.client.aio.models.generate_content(
                             model=current_model,
                             contents=prompt,
-                            config=types.GenerateContentConfig(**config_kwargs),
+                            config=types.GenerateContentConfig(**model_kwargs),
                         )
+                        record_llm_usage(self.name, current_model, response, search=with_search)
                         if with_search:
                             self.last_grounding_info = self._extract_grounding_info(response)
                             if self.last_grounding_info["queries"]:
@@ -180,6 +247,10 @@ class BaseAgent(abc.ABC):
                     except Exception as e:
                         last_error = e
                         err_str = str(e).lower()
+                        if thinking and "thinking" in err_str and ("400" in err_str or "invalid" in err_str):
+                            thinking_refused = True  # the models' default thinking from now on
+                            logger.warning(f"{current_model} rejected thinking_level={self.thinking_level}; retrying without it")
+                            continue  # the same attempt again
                         if with_search and ("429" in err_str or "quota" in err_str or "resource_exhausted" in err_str):
                             BaseAgent._search_disabled_until = time.monotonic() + BaseAgent.SEARCH_COOLDOWN_SECONDS
                             logger.warning(
@@ -205,6 +276,7 @@ class BaseAgent(abc.ABC):
                             await asyncio.sleep(1.0)
                         else:
                             break
+                    attempt += 1
                 if quota_aborted_search:
                     break
             if with_search and not quota_aborted_search:
@@ -221,10 +293,7 @@ class BaseAgent(abc.ABC):
         tools: list | None = None,
     ) -> str:
         """Call Gemini with function calling and fallback models."""
-        candidate_models = [self.model]
-        for fallback in ["gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash"]:
-            if fallback not in candidate_models:
-                candidate_models.append(fallback)
+        candidate_models = list(dict.fromkeys([self.model, *fallback_models(TOOLS_FALLBACK_MODELS)]))
 
         active_tools = tools or self.tools
         config_kwargs = {
@@ -245,6 +314,7 @@ class BaseAgent(abc.ABC):
                         contents=prompt,
                         config=types.GenerateContentConfig(**config_kwargs),
                     )
+                    record_llm_usage(self.name, current_model, response)
                     return response.text
                 except Exception as e:
                     last_error = e
