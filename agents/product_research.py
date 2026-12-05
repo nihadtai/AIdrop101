@@ -2,9 +2,11 @@
 Agent 1: product research
 =========================
 
-Candidates come only from the radar and are ranked by ``tools.winning_score``. The LLM writes
-English product copy for the chosen products; it neither scores nor picks them. When the radar
-has too few candidates the agent returns fewer than 3 instead of inventing products.
+Candidates come only from the radar and are ranked by ``tools.winning_score``. A product is
+offered only with a computed margin and with a score and data coverage above the configured
+minimum. The LLM writes English product copy for the chosen products; it neither scores nor
+picks them. When too few candidates pass, the agent returns fewer than 3 and logs why instead
+of inventing products.
 """
 
 import asyncio
@@ -254,6 +256,7 @@ def _score_fields(r: Dict[str, Any]) -> Dict[str, Any]:
     fields = {
         "radar_cluster_id": r["cluster_id"],
         "radar_title": r["title"],
+        "radar_category": r.get("category") or "",
         "winning_score": r["final"],
         "research_score": r["final"],
         "score_confidence": r["confidence"],
@@ -378,32 +381,29 @@ class ProductResearchAgent(BaseAgent):
             copies[copy["index"]] = copy
         return copies
 
-    async def _from_pool(self, user_id: str, category: str, excluded: List[Dict[str, str]]) -> List[Dict[str, Any]]:
-        """Unseen radar products another user already got, re-scored locally and re-gated."""
+    async def _pool_candidates(
+        self, user_id: str, category: str, excluded: List[Dict[str, str]]
+    ) -> Dict[str, Dict[str, Any]]:
+        """``{cluster_id: product}``: unseen radar products another user already got (their copy is written)."""
         pool = await asyncio.to_thread(
             fetch_unseen_from_pool, user_id=user_id, category=category, count=25, ttl_days=14,
         )
-        pool = [p for p in pool if p.get("radar_cluster_id")]  # older LLM-invented items are ignored
-        if not pool:
-            return []
-        scores = await asyncio.to_thread(winning_score.score_clusters, [p["radar_cluster_id"] for p in pool])
-        picked: List[Dict[str, Any]] = []
+        found: Dict[str, Dict[str, Any]] = {}
         for item in pool:
-            r = scores.get(item["radar_cluster_id"])
-            if not r or r["reject_reasons"] or _is_saturated(item):
-                continue
-            if is_fuzzy_duplicate(item, excluded) or is_fuzzy_duplicate(item, picked):
-                continue
-            product = _normalize_pool_item(item)
-            product.pop("estimated_margin_multiplier", None)
-            product.update(_score_fields(r))
-            img = str(product.get("image_url") or "")
-            if not img or not await asyncio.to_thread(_is_reachable_image, img):
-                product = await asyncio.to_thread(_attach_links, product, r.get("image", ""))
-            picked.append(product)
-            if len(picked) >= 3:
-                break
-        return picked
+            cid = item.get("radar_cluster_id")  # older LLM-invented items have none and are ignored
+            if cid and cid not in found and not _is_saturated(item) and not is_fuzzy_duplicate(item, excluded):
+                found[cid] = item
+        return found
+
+    async def _pool_product(self, item: Dict[str, Any], r: Dict[str, Any]) -> Dict[str, Any]:
+        """A pool product with today's scores (it was re-checked like any other candidate)."""
+        product = _normalize_pool_item(item)
+        product.pop("estimated_margin_multiplier", None)
+        product.update(_score_fields(r))
+        img = str(product.get("image_url") or "")
+        if not img or not await asyncio.to_thread(_is_reachable_image, img):
+            product = await asyncio.to_thread(_attach_links, product, r.get("image", ""))
+        return product
 
     async def run(self, state: ECommerceState) -> Dict[str, Any]:
         """Execute the product research phase: radar candidates -> scores -> English copy."""
@@ -420,36 +420,41 @@ class ProductResearchAgent(BaseAgent):
                 if r and not any(r.strip().lower() == (x.get("name") or "").lower() for x in excluded):
                     excluded.append({"name": r, "english_name": r, "status": "rejected"})
 
-            products = await self._from_pool(user_id, category, excluded)
-            from_pool = len(products)
-            run_logs: List[str] = []
-            new_products: List[Dict[str, Any]] = []
+            # Pool products go first in the queue and are re-checked like the radar candidates:
+            # the same gates, quality bar and data refresh (CJ, 1688, Trends) apply to both.
+            pool = await self._pool_candidates(user_id, category, excluded)
+            selection = await asyncio.to_thread(
+                winning_score.select_candidates, category, 3, excluded=excluded, first=list(pool),
+            )
+            run_logs: List[str] = [f"🔎 1-ci Agent: {selection.summary()}."]
 
-            if len(products) < 3:
-                enrich = int(winning_score.load_scoring_config()["final"]["agent_enrich_top"])
-                taken = {p["radar_cluster_id"] for p in products}
-                found = await asyncio.to_thread(
-                    winning_score.select_candidates, category, 3,
-                    excluded=excluded + products, enrich=enrich,
-                )
-                found = [r for r in found if r["cluster_id"] not in taken][: 3 - len(products)]
-                if found:
-                    copies = await self._write_copy(found)
-                    built = [_build_product(r, copies.get(i)) for i, r in enumerate(found, 1)]
-                    new_products = list(await asyncio.gather(
-                        *[asyncio.to_thread(_attach_links, p, r.get("image", "")) for p, r in zip(built, found)]
-                    ))
-                    products = products + new_products
-                    if any(p["copy_source"] == "template" for p in new_products):
-                        run_logs.append("⚠️ 1-ci Agent: Gemini mətni alınmadı, şablon mətn istifadə olundu.")
+            new_results = [r for r in selection.picked if r["cluster_id"] not in pool]
+            new_products: List[Dict[str, Any]] = []
+            if new_results:
+                copies = await self._write_copy(new_results)
+                built = [_build_product(r, copies.get(i)) for i, r in enumerate(new_results, 1)]
+                new_products = list(await asyncio.gather(
+                    *[asyncio.to_thread(_attach_links, p, r.get("image", "")) for p, r in zip(built, new_results)]
+                ))
+                if any(p["copy_source"] == "template" for p in new_products):
+                    run_logs.append("⚠️ 1-ci Agent: Gemini mətni alınmadı, şablon mətn istifadə olundu.")
+            new_by_id = {p["radar_cluster_id"]: p for p in new_products}
+            products: List[Dict[str, Any]] = []
+            for r in selection.picked:  # best first, as selected
+                cid = r["cluster_id"]
+                products.append(await self._pool_product(pool[cid], r) if cid in pool else new_by_id[cid])
+            from_pool = len(products) - len(new_products)
 
             if not products:
                 raise ValueError(
-                    f"Radarda '{category}' kateqoriyası üçün təsdiqlənmiş yeni namizəd yoxdur: radar skanı tələb olunur."
+                    f"Radarda '{category}' kateqoriyası üçün süzgəcdən keçən yeni namizəd yoxdur "
+                    f"({selection.summary()}). Yeni radar skanı tələb olunur."
                 )
 
-            if new_products:
-                await asyncio.to_thread(save_discovered_to_pool, new_products, category, False)
+            for cat in dict.fromkeys(p.get("radar_category") or category for p in new_products):
+                # each product under its own radar category, so users of that category find it in the pool
+                group = [p for p in new_products if (p.get("radar_category") or category) == cat]
+                await asyncio.to_thread(save_discovered_to_pool, group, cat, False)
             await asyncio.to_thread(mark_products_for_user, user_id, products, "shown", False)
             await asyncio.to_thread(sync_history_json)
 
@@ -457,12 +462,14 @@ class ProductResearchAgent(BaseAgent):
                 run_logs.append(f"⚡ 1-ci Agent: {from_pool} məhsul ortaq hovuzdan götürüldü (ballar yenidən yoxlanıldı).")
             for p in products:
                 margin = f"{p['margin_multiple']}x" if p["margin_multiple"] else "data yoxdur"
+                if p["margin_multiple"] and not p["margin_verified"]:
+                    margin += " (təxmini)"
                 run_logs.append(
                     f"📊 {p['name']}: bal {p['winning_score']}, etibar {p['score_confidence']:.0%}, marja {margin}"
                 )
             if len(products) < 3:
                 run_logs.append(
-                    f"⚠️ 1-ci Agent: radarda bu kateqoriya üçün yalnız {len(products)} təsdiqlənmiş namizəd var."
+                    f"⚠️ 1-ci Agent: bu kateqoriyada süzgəcdən yalnız {len(products)} namizəd keçdi."
                 )
             run_logs.append(f"✅ 1-ci Agent: {len(products)} məhsul tapıldı: {', '.join(p['name'] for p in products)}")
 

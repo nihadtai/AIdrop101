@@ -147,23 +147,34 @@ def _fetch_trend_batch(batch: List[str], geo: str, cfg: Dict[str, Any]) -> Dict[
         return _run_backup_trends(batch, geo, cfg)
 
 
+def _cached_trends(keywords: List[str], cfg: Dict[str, Any]) -> tuple:
+    """``(result, missing)``: cached series with data, and keywords with no fresh cache entry."""
+    geo = cfg.get("geo", "US")
+    ttl = float(cfg.get("ttl_hours", 72))
+    result: Dict[str, Dict[str, Any]] = {}
+    missing: List[str] = []
+    for kw in dict.fromkeys(k for k in keywords if k):
+        hit = _cache_get("trend_cache", f"{geo}:{kw}")
+        if hit and _fresh(hit["fetched_at"], ttl):
+            if hit["payload"]:  # an empty series is a cached "no data"
+                result[kw] = {"series": hit["payload"], "fetched_at": hit["fetched_at"], "url": _trends_url(kw, geo)}
+        else:
+            missing.append(kw)
+    return result, missing
+
+
+def missing_trends(keywords: List[str], cfg: Dict[str, Any]) -> List[str]:
+    """Keywords that have never been asked (or whose answer expired): a fetch could still change them."""
+    return _cached_trends(keywords, cfg)[1]
+
+
 def get_trends(keywords: List[str], cfg: Dict[str, Any], *, fetch: bool) -> Dict[str, Dict[str, Any]]:
     """
     ``{keyword: {"series": [...], "fetched_at", "url"}}`` for every keyword with data.
     With ``fetch`` the missing/expired keywords are requested from Apify in batches.
     """
     geo = cfg.get("geo", "US")
-    ttl = float(cfg.get("ttl_hours", 72))
-    result: Dict[str, Dict[str, Any]] = {}
-    missing: List[str] = []
-
-    for kw in dict.fromkeys(k for k in keywords if k):
-        hit = _cache_get("trend_cache", f"{geo}:{kw}")
-        if hit and _fresh(hit["fetched_at"], ttl):
-            if hit["payload"]:
-                result[kw] = {"series": hit["payload"], "fetched_at": hit["fetched_at"], "url": _trends_url(kw, geo)}
-        else:
-            missing.append(kw)
+    result, missing = _cached_trends(keywords, cfg)
 
     if not fetch or not missing or not cfg.get("enabled", True):
         return result
@@ -195,10 +206,40 @@ def _same_product(query: str, name: str, min_similarity: int) -> bool:
     return set(_words(query)) <= set(_words(name)) and compute_text_similarity(query, name) >= min_similarity
 
 
+def _relaxed_product(query: str, name: str, min_overlap: float, min_similarity: int) -> bool:
+    """
+    Looser match for long CJ titles and one missing modifier: the head noun (last query word)
+    must be in the title, with ``min_overlap`` of the query words and ``min_similarity``.
+    Measured with ``scripts/cj_match_eval.py`` before it is switched on.
+    """
+    words = _words(query)
+    title = set(_words(name))
+    if not words or words[-1] not in title:
+        return False
+    overlap = sum(1 for w in words if w in title) / len(words)
+    return overlap >= min_overlap and compute_text_similarity(query, name) >= min_similarity
+
+
+def match_kind(query: str, name: str, cfg: Dict[str, Any]) -> Optional[str]:
+    """``"strict"``, ``"relaxed"`` or ``None`` (not the same product)."""
+    if _same_product(query, name, int(cfg.get("min_similarity", 52))):
+        return "strict"
+    if _relaxed_product(query, name, float(cfg.get("relaxed_min_overlap", 0.6)),
+                        int(cfg.get("relaxed_min_similarity", 60))):
+        return "relaxed"
+    return None
+
+
+def strict_candidates(quote: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Candidates that passed the strict match (cache entries from before the relaxed rule have no tag)."""
+    return [c for c in (quote or {}).get("candidates", []) if c.get("match", "strict") == "strict"]
+
+
 def get_cj_quote(query: str, cfg: Dict[str, Any], *, fetch: bool) -> Optional[Dict[str, Any]]:
     """
     Relevance-checked CJ candidates for ``query``:
-    ``{"fetched_at", "candidates": [{"pid", "name", "cost", "listed", "url"}]}``.
+    ``{"fetched_at", "candidates": [{"pid", "name", "cost", "listed", "url", "match"}]}``.
+    ``match`` is "strict" or "relaxed"; relaxed ones are used only when ``cj_relaxed_match`` is on.
     ``None`` means "not known" (no cache and not allowed/able to fetch).
     """
     if not query:
@@ -213,30 +254,35 @@ def get_cj_quote(query: str, cfg: Dict[str, Any], *, fetch: bool) -> Optional[Di
 
     time.sleep(float(cfg.get("request_delay_s", 1.2)))
     raw = cj_dropshipping_tool.search_cj_products_live(query)
-    min_similarity = int(cfg.get("min_similarity", 52))
     candidates = [
         {"pid": p.get("id"), "name": p.get("name"), "cost": p.get("product_cost_usd"),
-         "listed": int(p.get("listed_count") or 0), "url": p.get("order_link")}
+         "listed": int(p.get("listed_count") or 0), "url": p.get("order_link"), "match": kind}
         for p in raw
-        if _same_product(query, str(p.get("name") or ""), min_similarity)
+        if (kind := match_kind(query, str(p.get("name") or ""), cfg))
     ]
     now = radar_common.utc_now_iso()
     _cache_put("cj_cache", query, candidates, now)
     return {"fetched_at": now, "candidates": candidates}
 
 
-def pick_cj_supplier(quote: Dict[str, Any], retail: Optional[float], min_cost_share: float) -> Optional[Dict[str, Any]]:
+def pick_cj_supplier(
+    quote: Dict[str, Any], retail: Optional[float], min_cost_share: float, allow_relaxed: bool = False
+) -> Optional[Dict[str, Any]]:
     """
-    Cheapest of the first three plausible candidates. A cost above retail is another product;
-    a cost far below retail is usually a spare part or accessory.
+    Cheapest of the first three plausible candidates, strict matches first. A cost above retail
+    is another product; a cost far below retail is usually a spare part or accessory.
     """
     if not retail:
         return None
-    plausible = [
-        c for c in quote.get("candidates", [])
-        if c.get("cost") and retail * min_cost_share <= c["cost"] < retail
-    ][:3]
-    return min(plausible, key=lambda c: c["cost"]) if plausible else None
+    kinds = ("strict", "relaxed") if allow_relaxed else ("strict",)
+    for kind in kinds:
+        plausible = [
+            c for c in quote.get("candidates", [])
+            if c.get("match", "strict") == kind and c.get("cost") and retail * min_cost_share <= c["cost"] < retail
+        ][:3]
+        if plausible:
+            return min(plausible, key=lambda c: c["cost"])
+    return None
 
 
 def get_cj_freight(pid: str, cfg: Dict[str, Any], *, fetch: bool) -> Optional[float]:
@@ -282,23 +328,28 @@ class CatalogPrices:
                 self._by_head[words[-1]].append((r["store"], set(words), float(r["price"])))
 
     def retail_price(
-        self, query: str, anchor: float, band: List[float], min_stores: int
+        self, query: str, anchor: Optional[float], band: List[float], min_stores: int,
+        *, max_spread: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Median of per-store median prices inside ``anchor * band``; ``None`` below ``min_stores``."""
+        """
+        Median of per-store median prices; ``None`` below ``min_stores``. With an Amazon
+        ``anchor`` only prices inside ``anchor * band`` count. Without one (Amazon hid its
+        price) the per-store prices must agree within ``max_spread`` instead.
+        """
         words = _words(query)
-        if len(words) < 2 or not anchor:
+        if len(words) < 2 or not (anchor or max_spread):
             return None
-        low, high = anchor * band[0], anchor * band[1]
+        low, high = (anchor * band[0], anchor * band[1]) if anchor else (0.0, float("inf"))
         per_store: Dict[str, List[float]] = defaultdict(list)
         for store, title_words, price in self._by_head.get(words[-1], []):
             if set(words) <= title_words and low <= price <= high:
                 per_store[store].append(price)
         if len(per_store) < min_stores:
             return None
-        return {
-            "price": round(statistics.median(statistics.median(v) for v in per_store.values()), 2),
-            "stores": sorted(per_store),
-        }
+        medians = [statistics.median(v) for v in per_store.values()]
+        if not anchor and max(medians) / min(medians) > float(max_spread):
+            return None
+        return {"price": round(statistics.median(medians), 2), "stores": sorted(per_store)}
 
 
 # ──────────────────────────── INTERNAL (SaaS) SATURATION ─────────────────────

@@ -11,9 +11,14 @@ Thresholds live in ``config/radar_sources.json`` -> ``scoring``.
 The pillars are combined by ``final_score``, filtered by ``gate_reasons`` and ranked by
 ``rank_candidates``. Weights are assumptions to be calibrated against real sales.
 
+Agent 1 offers a candidate only when it also passes ``quality_reasons`` (margin found,
+score and data coverage above the configured minimum); ``select_candidates`` completes the
+data of the best candidates in small batches until enough pass.
+
 CLI (local data and caches only; ``--enrich N`` makes paid/quota calls for the top N)::
 
     python -m tools.winning_score --category kitchen --explain
+    python -m tools.winning_score --category kitchen --select   # Agent 1's pick from cached data
 """
 
 from __future__ import annotations
@@ -24,6 +29,8 @@ import logging
 import math
 import statistics
 import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -73,9 +80,19 @@ DEFAULTS: Dict[str, Any] = {
         "low_net_profit_usd": 8.0,
         "low_net_factor": 0.7,
         "min_similarity": 52,
+        # looser CJ title match (a margin from it is marked as not verified). Measured with
+        # scripts/cj_match_eval.py on 112 labelled pairs (2026-12-05): precision 42% at
+        # similarity 50, 64% at 55, 100% at 60 but there all the gain came from one query.
+        # Off: low recall comes from brand/model words in the queries, not from the rule.
+        "cj_relaxed_match": False,
+        "relaxed_min_overlap": 0.6,
+        "relaxed_min_similarity": 60,
         "min_cost_share": 0.08,
         "catalog_price_band": [0.6, 2.5],
         "catalog_min_stores": 2,
+        # when Amazon shows no price: more stores, and their prices must agree
+        "catalog_anchorless_min_stores": 3,
+        "catalog_anchorless_max_spread": 2.5,
         "max_amazon_price_usd": 60.0,  # above this it is not a dropshipping product
         "ttl_hours": 24,
         "empty_ttl_hours": 6,
@@ -95,6 +112,7 @@ DEFAULTS: Dict[str, Any] = {
         "max_moq": 10,
         "min_cost_share": 0.02,
         "ttl_hours": 168,
+        "parallel_runs": 3,               # image searches of one batch run side by side
         # landed cost (3PL agent, China freight, YunExpress line, duty): config/economics.json
     },
     "saturation": {
@@ -111,8 +129,14 @@ DEFAULTS: Dict[str, Any] = {
         "stale_confidence_factor": 0.5,  # a stale pillar counts only this much towards confidence
         # cheap branded goods that cannot be dropshipped; added to amazon.exclude_brands
         "exclude_brands": [],
-        # Agent 1 fetches missing trend/CJ/1688 data for this many top candidates (paid Apify runs)
-        "agent_enrich_top": 6,
+        # quality bar for an offered product, checked after its data is complete
+        "min_score": 30,
+        "min_confidence": 0.65,
+        "require_margin": True,
+        # Agent 1 completes the data (CJ, 1688, Trends) of this many candidates at a time, and of
+        # at most enrich_max per run, until it has 3 that pass
+        "enrich_batch": 3,
+        "enrich_max": 9,
     },
     # Daily paid enrichment by the webapp scheduler; off until the Apify account is funded
     "scheduler": {
@@ -390,7 +414,8 @@ def margin_pillar(
 ) -> PillarResult:
     """
     ``retail`` = {"price", "source", "url"}; ``supplier`` = a CJ candidate or a 1688 estimate
-    (``source_1688.estimate_supplier``). Only a CJ cost counts as verified.
+    (``source_1688.estimate_supplier``). Only a strictly matched CJ cost counts as verified.
+    Without a margin ``details["missing"]`` says what was missing: "retail" or "supplier".
     """
     details: Dict[str, Any] = {
         "retail_price_usd": (retail or {}).get("price"),
@@ -400,13 +425,15 @@ def margin_pillar(
     amazon_price = (retail or {}).get("amazon_price")
     cap = float(cfg["max_amazon_price_usd"])
     too_expensive = (
-        f"Amazon qiyməti ${amazon_price:.2f} dropship aralığından yuxarıdır (>${cap:g})"
+        f"Amazon qiyməti dropship aralığından yuxarıdır (${amazon_price:.2f} > ${cap:g})"
         if amazon_price and amazon_price > cap else ""
     )
     if not retail or not supplier:
+        details["missing"] = "retail" if not retail else "supplier"
         return PillarResult(reject_reason=too_expensive, details=details)
 
     source = supplier.get("source", "cj")
+    match = supplier.get("match", "strict") if source == "cj" else None
     if source == "1688":
         shipping_usd = None
     shipping_estimated = shipping_usd is None
@@ -424,7 +451,8 @@ def margin_pillar(
 
     minimum = float(cfg["min_margin_multiple"])
     details.update(
-        landed_cost_usd=landed, margin_multiple=multiple, net_profit_usd=net, margin_verified=source == "cj",
+        landed_cost_usd=landed, margin_multiple=multiple, net_profit_usd=net,
+        margin_verified=source == "cj" and match == "strict",
         shipping_estimated=shipping_estimated, cost_source=source,
         supplier_hint=(
             {"cj_pid": supplier.get("pid"), "cost": cost, "freight": None if shipping_estimated else shipping}
@@ -432,6 +460,8 @@ def margin_pillar(
             {"offer_id": supplier.get("pid"), "url": supplier.get("url"), "cost": cost}
         ),
     )
+    if match:
+        details["cj_match"] = match
     if source == "1688":
         cost_text = (
             f"1688 təxmini: {supplier['matches']} oxşar şəklin medianı ¥{supplier['price_cny']:g} = ${cost:.2f}, "
@@ -439,7 +469,8 @@ def margin_pillar(
         )
     else:
         ship_note = " (çatdırılma təxminidir)" if shipping_estimated else ""
-        cost_text = f"maya ${cost:.2f} + çatdırılma ${shipping:.2f}{ship_note} = {multiple}x"
+        match_note = f" (CJ yumşaq uyğunluq: '{str(supplier.get('name') or '')[:60]}')" if match == "relaxed" else ""
+        cost_text = f"maya ${cost:.2f} + çatdırılma ${shipping:.2f}{ship_note} = {multiple}x{match_note}"
     return PillarResult(
         score=round(score, 1), available=True,
         partial=shipping_estimated or retail.get("source") == "amazon_estimate",
@@ -495,9 +526,9 @@ def saturation_pillar(
     if known_saturated:
         reject = "doymuş məhsul siyahısındadır"
     elif store_count is not None and store_count >= int(cfg["block_min_stores"]):
-        reject = f"{store_count} mağaza artıq satır"
+        reject = f"artıq çox mağaza satır ({store_count} mağaza)"
     elif score >= float(cfg["block_score"]):
-        reject = f"doyma balı {score:.0f}"
+        reject = f"doyma balı yüksəkdir ({score:.0f})"
 
     facts = []
     if store_count is not None:
@@ -566,7 +597,11 @@ def _latest_value(observations: List[Dict[str, Any]], source: str, name: str) ->
 def _retail_price(
     observations: List[Dict[str, Any]], query: str, catalog: scoring_data.CatalogPrices, cfg: Dict[str, Any]
 ) -> Optional[Dict[str, Any]]:
-    """Own Shopify price, else matching catalogue products, else the Amazon price with an uplift."""
+    """
+    Own Shopify price, else matching catalogue products, else the Amazon price with an uplift.
+    When Amazon hid its price, the catalogue still counts if enough stores agree on one.
+    The supplier cost is never used: a retail price derived from it would make every margin look good.
+    """
     own = [r for r in _latest_value(observations, "shopify", "price").values() if r["price"] > 0]
     amazon = [r for r in _latest_value(observations, "amazon", "price").values() if r["price"] > 0]
     anchor = statistics.median(r["price"] for r in amazon) if amazon else None
@@ -574,13 +609,45 @@ def _retail_price(
         return {"price": round(statistics.median(r["price"] for r in own), 2), "source": "shopify",
                 "url": own[0].get("url") or "", "amazon_price": anchor}
     if anchor is None:
-        return None
+        found = catalog.retail_price(
+            query, None, cfg["catalog_price_band"], int(cfg["catalog_anchorless_min_stores"]),
+            max_spread=float(cfg["catalog_anchorless_max_spread"]),
+        )
+        if not found:
+            return None
+        return {"price": found["price"], "source": "shopify_catalog",
+                "url": f"https://{found['stores'][0]}", "stores": found["stores"], "amazon_price": None}
     found = catalog.retail_price(query, anchor, cfg["catalog_price_band"], int(cfg["catalog_min_stores"]))
     if found:
         return {"price": found["price"], "source": "shopify_catalog",
                 "url": f"https://{found['stores'][0]}", "stores": found["stores"], "amazon_price": anchor}
     return {"price": round(anchor * float(cfg["amazon_to_dtc_uplift"]), 2), "source": "amazon_estimate",
             "url": amazon[0].get("url") or "", "amazon_price": anchor}
+
+
+def _search_image(observations: List[Dict[str, Any]]) -> str:
+    """Photo for the 1688 image search: the Amazon one, else a Shopify one."""
+    for source in ("amazon", "shopify"):
+        images = [
+            r["image"] for r in _latest_value(observations, source, "image").values()
+            if str(r["image"]).startswith("http")
+        ]
+        if images:
+            return images[-1]
+    return ""
+
+
+def _search_1688(images: Dict[str, str], cfg: Dict[str, Any], fetch: bool) -> Dict[str, Optional[Dict[str, Any]]]:
+    """1688 image search per cluster (``{cluster_id: image}``); paid runs of one call run side by side."""
+    urls = list(dict.fromkeys(images.values()))
+    workers = max(1, min(len(urls), int(cfg.get("parallel_runs", 3)))) if fetch else 1
+    if workers == 1:
+        found = {url: source_1688.search_by_image(url, cfg, fetch=fetch) for url in urls}
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {url: pool.submit(source_1688.search_by_image, url, cfg, fetch=fetch) for url in urls}
+            found = {url: future.result() for url, future in futures.items()}
+    return {cid: found[url] for cid, url in images.items()}
 
 
 def evaluate_clusters(
@@ -595,6 +662,11 @@ def evaluate_clusters(
     """
     Compute all pillars for the clusters. Without the ``fetch_*`` flags only local data and
     caches are used (no network, no cost).
+
+    The margin comes first: CJ (free quota), then a paid 1688 image search only where CJ has no
+    supplier. Google Trends is then fetched only for clusters that have a margin (when the
+    margin is required), so no money goes to candidates that cannot be offered anyway.
+    ``unfetched`` lists the lookups that still have no answer and that a fetch could change.
     """
     cfg = load_scoring_config()
     now = now or datetime.now(timezone.utc)
@@ -608,41 +680,66 @@ def evaluate_clusters(
         return {}
 
     queries = {c["cluster_id"]: scoring_data.sourcing_query(c["title"]) for c in clusters}
-    trends = scoring_data.get_trends(list(queries.values()), cfg["trend"], fetch=fetch_trends)
     catalog_prices = scoring_data.CatalogPrices()
     catalog_stores = CatalogIndex()
     users = scoring_data.count_users_shown([c["title"] for c in clusters])
+    margin_cfg, cfg_1688 = cfg["margin"], cfg["source_1688"]
 
     from agents.product_research import _is_saturated  # lazy: agents import the LLM client
 
+    # 1. margin: retail price, then CJ, then 1688 where CJ has no supplier
+    costs: Dict[str, Dict[str, Any]] = {}
+    for c in clusters:
+        cid, obs, query = c["cluster_id"], c["observations"], queries[c["cluster_id"]]
+        retail = _retail_price(obs, query, catalog_prices, margin_cfg)
+        # without a retail price no margin can come out of a lookup, so none is made
+        quote = scoring_data.get_cj_quote(query, margin_cfg, fetch=fetch_cj and retail is not None)
+        supplier = shipping = None
+        if quote and retail:
+            supplier = scoring_data.pick_cj_supplier(
+                quote, retail["price"], float(margin_cfg["min_cost_share"]), bool(margin_cfg["cj_relaxed_match"])
+            )
+        if supplier:
+            shipping = scoring_data.get_cj_freight(supplier["pid"], margin_cfg, fetch=fetch_freight)
+        # paid, so never for items already outside the dropshipping price range
+        too_expensive = retail is not None and (retail.get("amazon_price") or 0) > float(margin_cfg["max_amazon_price_usd"])
+        image = _search_image(obs) if retail and not supplier and not too_expensive else ""
+        costs[cid] = {
+            "retail": retail, "quote": quote, "supplier": supplier, "shipping": shipping,
+            "fetched_at": (quote or {}).get("fetched_at", ""),
+            "image_1688": image if cfg_1688.get("enabled", True) else "",
+        }
+
+    found_1688 = _search_1688(
+        {cid: d["image_1688"] for cid, d in costs.items() if d["image_1688"]}, cfg_1688, fetch_1688
+    )
+    for cid, found in found_1688.items():
+        if found:
+            d = costs[cid]
+            d["supplier"] = source_1688.estimate_supplier(found, d["retail"]["price"], cfg_1688)
+            d["fetched_at"] = found["fetched_at"] if d["supplier"] else d["fetched_at"]
+    margins = {
+        cid: margin_pillar(d["retail"], d["supplier"], d["shipping"], margin_cfg, d["fetched_at"])
+        for cid, d in costs.items()
+    }
+
+    # 2. demand trend: from the cache for all, fetched only where it can still matter
+    trends = scoring_data.get_trends(list(queries.values()), cfg["trend"], fetch=False)
+    margin_first = bool(cfg["final"].get("require_margin", True))
+    wanted = [queries[cid] for cid in costs if margins[cid].available or not margin_first]
+    if fetch_trends and wanted:
+        trends.update(scoring_data.get_trends(wanted, cfg["trend"], fetch=True))
+    trend_unknown = set(scoring_data.missing_trends(wanted, cfg["trend"]))
+
+    # 3. saturation and the result
     result: Dict[str, Dict[str, Any]] = {}
     for c in clusters:
         cid, obs, query = c["cluster_id"], c["observations"], queries[c["cluster_id"]]
+        d = costs[cid]
         trend = trend_pillar(trends.get(query), query, cfg["trend"])
-
-        retail = _retail_price(obs, query, catalog_prices, cfg["margin"])
-        quote = scoring_data.get_cj_quote(query, cfg["margin"], fetch=fetch_cj)
-        supplier = shipping = None
-        if quote:
-            supplier = scoring_data.pick_cj_supplier(
-                quote, (retail or {}).get("price"), float(cfg["margin"]["min_cost_share"])
-            )
-        cost_fetched_at = (quote or {}).get("fetched_at", "")
-        if supplier:
-            shipping = scoring_data.get_cj_freight(supplier["pid"], cfg["margin"], fetch=fetch_freight)
-        elif retail:
-            # paid, so never for items already outside the dropshipping price range
-            too_expensive = (retail.get("amazon_price") or 0) > float(cfg["margin"]["max_amazon_price_usd"])
-            images = [r["image"] for r in _latest_value(obs, "amazon", "image").values() if r["image"]]
-            if images and not too_expensive:
-                found = source_1688.search_by_image(images[-1], cfg["source_1688"], fetch=fetch_1688)
-                if found:
-                    supplier = source_1688.estimate_supplier(found, retail["price"], cfg["source_1688"])
-                    cost_fetched_at = found["fetched_at"]
-
         reviews = [r["reviews"] for r in _latest_value(obs, "amazon", "reviews").values()]
         first_seen = min((t for r in obs if (t := radar_common.parse_iso(r["observed_at"]))), default=None)
-        listed = [x["listed"] for x in (quote or {}).get("candidates", [])]
+        listed = [x["listed"] for x in scoring_data.strict_candidates(d["quote"])]
         own_stores = {r.get("origin") for r in obs if r["source"] == "shopify"}
         saturation = saturation_pillar(
             store_count=len(own_stores | set(catalog_stores.stores_selling(c["title"]))),
@@ -655,17 +752,29 @@ def evaluate_clusters(
             cfg=cfg["saturation"],
         )
 
+        unfetched: List[str] = []
+        if d["retail"]:
+            if d["quote"] is None:
+                unfetched.append("cj")
+            elif d["supplier"] and d["supplier"].get("source", "cj") == "cj" and d["shipping"] is None:
+                unfetched.append("freight")
+            if d["image_1688"] and found_1688.get(cid) is None:
+                unfetched.append("1688")
+        if query in trend_unknown:
+            unfetched.append("trend")
+
         image_rows = [r for r in obs if r.get("image")]  # oldest first
         url_rows = [r for r in obs if r.get("url")]
         result[cid] = {
             "cluster_id": cid, "title": c["title"], "category": c["category"], "query": query,
             "image": image_rows[-1]["image"] if image_rows else "",
             "url": url_rows[-1]["url"] if url_rows else "",
+            "unfetched": unfetched,
             "pillars": {
                 "velocity": velocity_pillar(obs, scans, recent[cid], cfg["velocity"], now),
                 "ads": ads_pillar(),
                 "trend": trend,
-                "margin": margin_pillar(retail, supplier, shipping, cfg["margin"], cost_fetched_at),
+                "margin": margins[cid],
                 "saturation": saturation,
             },
         }
@@ -712,6 +821,33 @@ def gate_reasons(title: str, pillars: Dict[str, PillarResult], blocked_brands: L
     return reasons
 
 
+def _missing_margin_reason(margin: PillarResult, unfetched: List[str]) -> str:
+    if margin.details.get("missing") == "retail":
+        return "satış qiyməti tapılmadı"
+    if {"cj", "1688"} & set(unfetched):
+        return "tədarükçü yoxlanılmayıb (CJ/1688 datası yoxdur)"
+    return "tədarükçü tapılmadı (CJ, 1688)"
+
+
+def quality_reasons(r: Dict[str, Any], cfg: Dict[str, Any]) -> List[str]:
+    """
+    Why a candidate that passed the gates is still not good enough to offer: no margin, low
+    score or too little data. Meant for a candidate whose data is complete; empty when it passes.
+    """
+    final = cfg["final"]
+    reasons: List[str] = []
+    margin = r["pillars"]["margin"]
+    if final.get("require_margin", True) and not margin.available:
+        reasons.append(_missing_margin_reason(margin, r.get("unfetched", [])))
+    min_score = float(final.get("min_score", 0))
+    if r["final"] < min_score:
+        reasons.append(f"bal aşağıdır ({r['final']:g} < {min_score:g})")
+    min_confidence = float(final.get("min_confidence", 0))
+    if r["confidence"] < min_confidence:
+        reasons.append(f"data əhatəsi azdır ({r['confidence']:.0%} < {min_confidence:.0%})")
+    return reasons
+
+
 def _blocked_brands(cfg: Dict[str, Any]) -> List[str]:
     amazon = radar_common.load_radar_config().get("amazon", {})
     return list(amazon.get("exclude_brands", [])) + list(cfg["final"]["exclude_brands"])
@@ -721,8 +857,9 @@ def score_clusters(
     cluster_ids: List[str], *, enrich: bool = False, now: Optional[datetime] = None
 ) -> Dict[str, Dict[str, Any]]:
     """
-    Pillars, final score and reject reasons per cluster. With ``enrich`` missing trend, CJ and
-    1688 data is fetched (paid Apify runs and CJ quota); otherwise local data and caches only.
+    Pillars, final score, hard-gate ``reject_reasons`` and ``quality_reasons`` per cluster.
+    With ``enrich`` missing CJ, 1688 and trend data is fetched (paid Apify runs and CJ quota);
+    otherwise local data and caches only.
     """
     cfg = load_scoring_config()
     brands = _blocked_brands(cfg)
@@ -732,7 +869,13 @@ def score_clusters(
     for r in results.values():
         r.update(final_score(r["pillars"], cfg))
         r["reject_reasons"] = gate_reasons(r["title"], r["pillars"], brands)
+        r["quality_reasons"] = quality_reasons(r, cfg)
     return results
+
+
+def _order(r: Dict[str, Any]) -> tuple:
+    """Passing candidates first, then the best ``rank_key``."""
+    return (bool(r["reject_reasons"]), -r["rank_key"], r["cluster_id"])
 
 
 def rank_candidates(
@@ -757,17 +900,51 @@ def rank_candidates(
     with radar_history.connect() as conn:
         ids = [r["cluster_id"] for r in conn.execute(sql, params)]
 
-    def order(r: Dict[str, Any]) -> tuple:
-        return (bool(r["reject_reasons"]), -r["rank_key"], r["cluster_id"])
-
     results = score_clusters(ids, now=now)
     if enrich > 0:
         top = [
-            r["cluster_id"] for r in sorted(results.values(), key=order)
+            r["cluster_id"] for r in sorted(results.values(), key=_order)
             if not r["reject_reasons"] and not (skip and skip(r))
         ][:enrich]
         results.update(score_clusters(top, enrich=True, now=now))
-    return sorted(results.values(), key=order)
+    return sorted(results.values(), key=_order)
+
+
+@dataclass
+class Selection:
+    """What ``select_candidates`` picked, and why the others were not offered."""
+
+    picked: List[Dict[str, Any]] = field(default_factory=list)
+    judged: int = 0       # candidates that passed the gates and were judged on their data
+    fetched: int = 0      # of those, how many had missing data fetched (CJ quota, paid Apify runs)
+    dropped: List[Dict[str, Any]] = field(default_factory=list)  # {"cluster_id", "title", "reasons"}
+    gated: int = 0        # rejected by the hard gates before any lookup (brand, no velocity, ...)
+    seen: int = 0         # already shown to or rejected by this user
+    unchecked: int = 0    # left out because ``enrich_max`` candidates were already fetched
+
+    def reason_counts(self) -> Dict[str, int]:
+        """Main reason of every dropped candidate, without its numbers in brackets."""
+        counts = Counter(d["reasons"][0].split(" (")[0] for d in self.dropped if d["reasons"])
+        return dict(counts.most_common())
+
+    def summary(self) -> str:
+        parts = [
+            f"{self.judged} namizəd yoxlandı, {self.fetched} namizəd üçün yeni data çəkildi, "
+            f"{len(self.picked)} namizəd keçdi"
+        ]
+        if self.dropped:
+            parts.append("düşənlər: " + ", ".join(f"{n} namizəddə {reason}" for reason, n in self.reason_counts().items()))
+        if self.unchecked:
+            parts.append(f"{self.unchecked} namizəd limitə görə yoxlanılmadı")
+        if self.gated:
+            parts.append(f"{self.gated} namizəd sərt süzgəcdən keçmədi")
+        if self.seen:
+            parts.append(f"{self.seen} namizəd artıq göstərilib")
+        return "; ".join(parts)
+
+
+def _head(r: Dict[str, Any]) -> str:
+    return (r["query"].split() or [r["cluster_id"]])[-1].rstrip("s")
 
 
 def select_candidates(
@@ -775,29 +952,80 @@ def select_candidates(
     limit: int = 3,
     *,
     excluded: Optional[List[Dict[str, str]]] = None,
-    enrich: int = 0,
+    first: Optional[List[str]] = None,
+    enrich: bool = True,
     now: Optional[datetime] = None,
-) -> List[Dict[str, Any]]:
+) -> Selection:
     """
-    Up to ``limit`` passing candidates with different head nouns, skipping the ``excluded``
-    (already seen or rejected) ones. Returns fewer rather than filling the gap.
+    Up to ``limit`` candidates with different head nouns that pass the gates and the quality bar.
+
+    Candidates are ranked for free on local data; ``first`` (cluster ids, e.g. pool products)
+    go before the ranked radar. Gated and ``excluded`` (already seen or rejected) ones are left
+    out. The rest are judged in order: a candidate whose lookups are all cached is judged as it
+    is; the others get their missing data fetched ``enrich_batch`` at a time, for at most
+    ``enrich_max`` candidates. Returns fewer rather than filling the gap.
     """
     from tools.discovery_pool import is_fuzzy_duplicate  # lazy: opens the pool database
 
-    def seen(r: Dict[str, Any]) -> bool:
-        return bool(excluded) and is_fuzzy_duplicate(r["title"], r["title"], excluded)
+    cfg = load_scoring_config()
+    batch_size = max(1, int(cfg["final"]["enrich_batch"]))
+    fetch_limit = int(cfg["final"]["enrich_max"]) if enrich else 0
+    sel = Selection()
 
-    picked: List[Dict[str, Any]] = []
-    heads = set()
-    for r in rank_candidates(category, enrich=enrich, skip=seen, now=now):
-        if len(picked) >= limit:
-            break
-        head = (r["query"].split() or [r["cluster_id"]])[-1].rstrip("s")
-        if r["reject_reasons"] or head in heads or seen(r):
-            continue
-        heads.add(head)
-        picked.append(r)
-    return picked
+    ranked = rank_candidates(category, now=now)
+    by_id = {r["cluster_id"]: r for r in ranked}
+    first_ids = [cid for cid in dict.fromkeys(first or [])]
+    outside = [cid for cid in first_ids if cid not in by_id]  # older or from another category
+    if outside:
+        by_id.update(score_clusters(outside, now=now))
+    front = sorted((by_id[cid] for cid in first_ids if cid in by_id), key=_order)
+    queue: List[Dict[str, Any]] = []
+    for r in front + [r for r in ranked if r["cluster_id"] not in set(first_ids)]:
+        if r["reject_reasons"]:
+            sel.gated += 1
+        elif excluded and is_fuzzy_duplicate(r["title"], r["title"], excluded):
+            sel.seen += 1
+        else:
+            queue.append(r)
+
+    heads: set = set()
+    while len(sel.picked) < limit and queue:
+        group: List[tuple] = []
+        deferred: List[Dict[str, Any]] = []
+        group_heads: set = set()
+        to_fetch = 0
+        while queue and to_fetch < batch_size:
+            r = queue.pop(0)
+            head = _head(r)
+            if head in heads:
+                continue  # the same kind of product is already picked
+            if head in group_heads:
+                deferred.append(r)  # judged after this group, if still needed
+                continue
+            fetch = bool(r.get("unfetched"))
+            if fetch and sel.fetched + to_fetch >= fetch_limit:
+                if enrich:
+                    sel.unchecked += 1
+                    continue
+                fetch = False  # cache-only mode: judged on what is known
+            to_fetch += fetch
+            group.append((r, fetch))
+            group_heads.add(head)
+        queue = deferred + queue
+
+        ids = [r["cluster_id"] for r, fetch in group if fetch]
+        fresh = score_clusters(ids, enrich=True, now=now) if ids else {}
+        sel.fetched += len(ids)
+        for r, _ in group:
+            r = fresh.get(r["cluster_id"], r)
+            sel.judged += 1
+            reasons = list(r["reject_reasons"]) + quality_reasons(r, cfg)
+            if reasons:
+                sel.dropped.append({"cluster_id": r["cluster_id"], "title": r["title"], "reasons": reasons})
+            elif len(sel.picked) < limit and _head(r) not in heads:
+                heads.add(_head(r))
+                sel.picked.append(r)
+    return sel
 
 
 # ──────────────────────────── DAILY ENRICHMENT ───────────────────────────────
@@ -848,6 +1076,8 @@ def format_candidate(position: int, r: Dict[str, Any], explain: bool) -> str:
     ]
     if r["reject_reasons"]:
         lines.append("    RƏDD: " + "; ".join(r["reject_reasons"]))
+    elif r.get("quality_reasons"):
+        lines.append("    KEYFİYYƏT: " + "; ".join(r["quality_reasons"]))
     if not explain:
         return "\n".join(lines)
     lines.append(f"    sorğu: '{r['query']}'  ({r['cluster_id']})")
@@ -870,16 +1100,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--explain", action="store_true", help="hər bölməni sübut linkləri ilə göstər")
     parser.add_argument("--enrich", type=int, default=0, metavar="N",
                         help="top N namizəd üçün trend/CJ/1688 datasını çək (ödənişli Apify, CJ kvotası)")
+    parser.add_argument("--select", action="store_true",
+                        help="Agent 1-in seçimini yalnız keşdəki datayla göstər (pulsuz)")
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")  # Windows consoles default to a legacy code page
+
+    if args.select:
+        sel = select_candidates(args.category, enrich=False)
+        print(f"{args.category}: {sel.summary()}\n")
+        for position, r in enumerate(sel.picked, 1):
+            print(format_candidate(position, r, args.explain))
+        for d in sel.dropped[:args.top]:
+            print(f"  düşdü: {d['title'][:70]} | {'; '.join(d['reasons'])}")
+        return 0 if sel.picked else 1
 
     ranked = rank_candidates(args.category, enrich=args.enrich)
     if not ranked:
         print(f"'{args.category}' üçün radarda təzə namizəd yoxdur: radar skanı lazımdır.")
         return 1
     passing = sum(1 for r in ranked if not r["reject_reasons"])
-    print(f"{args.category}: {len(ranked)} namizəd, {passing} gate-lərdən keçir\n")
+    offered = sum(1 for r in ranked if not r["reject_reasons"] and not r["quality_reasons"])
+    print(f"{args.category}: {len(ranked)} namizəd, {passing} gate-lərdən keçir, "
+          f"{offered} keyfiyyət həddindən də keçir\n")
     for position, r in enumerate(ranked[:args.top], 1):
         print(format_candidate(position, r, args.explain))
     return 0

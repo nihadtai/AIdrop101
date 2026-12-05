@@ -1,9 +1,13 @@
 import os
 import json
 import time
+import hashlib
 import logging
+import threading
 import urllib.request
 import urllib.parse
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
 
@@ -11,57 +15,143 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 CJ_API_BASE = "https://developers.cjdropshipping.com/api2.0/v1"
+# Access and refresh tokens survive restarts here (gitignored, owner-only on Linux). CJ allows
+# one call per second and returns the same token for 24 hours, so asking again gains nothing.
+CJ_TOKEN_PATH = Path(__file__).resolve().parents[1] / "data" / "cj_token.json"
+_REFRESH_BEFORE_S = 24 * 3600      # renew one day before the access token expires
+_FALLBACK_LIFETIME_S = 7 * 24 * 3600  # when CJ gives no expiry date
+_TOKEN_LOCK = threading.Lock()
 _CJ_TOKEN_CACHE: Dict[str, Any] = {
     "token": None,
     "expires_at": 0,
 }
 
+
+def _key_fingerprint(key: str) -> str:
+    """Ties a stored token to the API key it came from (a changed key needs a new token)."""
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def _parse_expiry(value: Any) -> float:
+    """CJ dates are ISO 8601 with an offset ("2021-08-18T09:16:33+08:00"); 0 when unreadable."""
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _read_token_file() -> Dict[str, Any]:
+    try:
+        data = json.loads(CJ_TOKEN_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_token_file(record: Dict[str, Any]) -> None:
+    """Atomic write; the file is created owner-only so the tokens are never world-readable."""
+    try:
+        CJ_TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CJ_TOKEN_PATH.with_name(CJ_TOKEN_PATH.name + ".tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(record, f)
+        os.replace(tmp, CJ_TOKEN_PATH)
+    except OSError as e:
+        logger.warning(f"CJ token not saved to disk: {e.__class__.__name__}")
+
+
+def _post_auth(path: str, body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """POST to the CJ authentication API; ``data`` of a successful answer or ``None``. Logs no secrets."""
+    req = urllib.request.Request(
+        f"{CJ_API_BASE}/authentication/{path}",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "ECommerce-Agent/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as response:
+            res_data = json.loads(response.read().decode("utf-8"))
+    except Exception as e:
+        logger.error(f"CJ {path} failed: {e.__class__.__name__}: {getattr(e, 'code', '')}")
+        return None
+    if res_data.get("code") == 200 and res_data.get("data"):
+        return res_data["data"]
+    logger.error(f"CJ {path} refused: {res_data.get('code')} {res_data.get('message')}")
+    return None
+
+
+def _store_token(data: Dict[str, Any], fingerprint: str, previous: Dict[str, Any]) -> Optional[str]:
+    token = data.get("accessToken")
+    if not token:
+        return None
+    now = time.time()
+    record = {
+        "key_fingerprint": fingerprint,
+        "token": token,
+        "expires_at": _parse_expiry(data.get("accessTokenExpiryDate")) or now + _FALLBACK_LIFETIME_S,
+        "refresh_token": data.get("refreshToken") or previous.get("refresh_token") or "",
+        "refresh_expires_at": _parse_expiry(data.get("refreshTokenExpiryDate")) or previous.get("refresh_expires_at", 0),
+        "saved_at": now,
+    }
+    _CJ_TOKEN_CACHE.clear()
+    _CJ_TOKEN_CACHE.update(record)
+    _write_token_file(record)
+    return token
+
+
+def reset_cj_token() -> None:
+    """Forget the stored token (memory and disk), e.g. after the API key was replaced."""
+    with _TOKEN_LOCK:
+        _CJ_TOKEN_CACHE.clear()
+        _CJ_TOKEN_CACHE.update({"token": None, "expires_at": 0})
+        try:
+            CJ_TOKEN_PATH.unlink()
+        except OSError:
+            pass
+
+
 def get_cj_access_token(api_key: Optional[str] = None) -> Optional[str]:
     """
-    Obtains or returns the cached CJ Dropshipping Access Token.
-    Tokens are valid for up to 180 days and cached locally to prevent API rate limiting.
+    CJ access token. It is kept in memory and in ``data/cj_token.json`` (never logged), so a
+    restart does not ask CJ again. One day before it expires it is renewed with the refresh
+    token; a new one is requested only when that fails or the API key changed.
     """
-    global _CJ_TOKEN_CACHE
-    
-    # 1. Check in-memory cache
-    now = time.time()
-    if _CJ_TOKEN_CACHE["token"] and _CJ_TOKEN_CACHE["expires_at"] > now + 3600:
-        return _CJ_TOKEN_CACHE["token"]
-
-    key = api_key or os.getenv("CJ_API_KEY")
+    key = (api_key or os.getenv("CJ_API_KEY") or "").strip()
     if not key or "your_cj_api_key" in key:
         logger.warning("CJ_API_KEY is not configured in .env")
         return None
+    fingerprint = _key_fingerprint(key)
 
-    try:
-        logger.info("Requesting new CJ Dropshipping Access Token...")
-        url = f"{CJ_API_BASE}/authentication/getAccessToken"
-        payload = json.dumps({"apiKey": key.strip()}).encode("utf-8")
-        
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": "ECommerce-Agent/1.0"
-            }
-        )
-        
-        with urllib.request.urlopen(req, timeout=12) as response:
-            res_data = json.loads(response.read().decode("utf-8"))
-            
-            if res_data.get("code") == 200 and res_data.get("data"):
-                token = res_data["data"].get("accessToken")
-                # Tokens are valid for 180 days; cache for 7 days locally for safety
-                _CJ_TOKEN_CACHE["token"] = token
-                _CJ_TOKEN_CACHE["expires_at"] = now + (7 * 24 * 3600)
-                logger.info("Successfully acquired CJ Dropshipping Access Token.")
+    with _TOKEN_LOCK:
+        now = time.time()
+        stored = dict(_CJ_TOKEN_CACHE)
+        if not stored.get("token") or stored.get("key_fingerprint") != fingerprint:
+            stored = _read_token_file()
+            if stored.get("key_fingerprint") != fingerprint:
+                stored = {}
+        if stored.get("token") and float(stored.get("expires_at") or 0) > now + _REFRESH_BEFORE_S:
+            if _CJ_TOKEN_CACHE.get("token") != stored["token"]:
+                _CJ_TOKEN_CACHE.clear()
+                _CJ_TOKEN_CACHE.update(stored)
+            return stored["token"]
+
+        refresh_until = float(stored.get("refresh_expires_at") or 0)
+        if stored.get("refresh_token") and (not refresh_until or refresh_until > now):
+            logger.info("Renewing the CJ Dropshipping access token with the refresh token...")
+            data = _post_auth("refreshAccessToken", {"refreshToken": stored["refresh_token"]})
+            token = _store_token(data, fingerprint, stored) if data else None
+            if token:
                 return token
-            else:
-                logger.error(f"Failed to get CJ access token: {res_data.get('message')}")
-                return None
-    except Exception as e:
-        logger.error(f"Error authenticating with CJ Dropshipping API: {e}")
+
+        logger.info("Requesting a new CJ Dropshipping access token...")
+        data = _post_auth("getAccessToken", {"apiKey": key})
+        token = _store_token(data, fingerprint, stored) if data else None
+        if token:
+            logger.info("CJ Dropshipping access token acquired.")
+            return token
+        # an access token that is about to expire still works until it does
+        if stored.get("token") and float(stored.get("expires_at") or 0) > now:
+            return stored["token"]
         return None
 
 

@@ -457,6 +457,12 @@
       },
       "saturation_weight": 0.5,
       "stale_confidence_factor": 0.5,
+      "_comment": "Agent 1 offers a product only with a margin, score >= min_score and data coverage >= min_confidence. It completes the data of enrich_batch candidates at a time, at most enrich_max per run.",
+      "min_score": 30,
+      "min_confidence": 0.65,
+      "require_margin": true,
+      "enrich_batch": 3,
+      "enrich_max": 9,
       "exclude_brands": ["echo dot", "echo show", "echo pop", "fire tv", "fire hd", "blink", "ring doorbell", "jbl", "anker", "soundcore", "roku", "beats", "logitech", "sandisk", "tp-link", "kasa", "airtag", "google nest", "amazon fire", "amazon smart"]
     },
     "scheduler": {

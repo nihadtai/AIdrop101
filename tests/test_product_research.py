@@ -79,7 +79,7 @@ def test_saturated_filter():
 
 # ── full run() with fake radar results, fake Gemini and an isolated pool DB ──
 
-def _result(cid, title, query, score=60.0, multiple=None, reasons=()):
+def _result(cid, title, query, score=60.0, multiple=4.0, reasons=(), confidence=0.75):
     evidence = [{"source": "amazon", "value": "rank 45->8", "url": f"https://amazon.com/dp/{cid}", "fetched_at": "t"}]
     pillars = {name: ws.PillarResult() for name in ("trend", "margin", "saturation", "ads")}
     pillars["velocity"] = ws.PillarResult(score=score, available=True, evidence=evidence)
@@ -88,10 +88,12 @@ def _result(cid, title, query, score=60.0, multiple=None, reasons=()):
             "margin_multiple": multiple, "retail_price_usd": 39.99, "retail_source": "amazon_estimate",
             "cost_source": "1688", "landed_cost_usd": 6.0, "margin_verified": False,
         })
+    else:
+        pillars["margin"] = ws.PillarResult(details={"missing": "retail", "margin_verified": False})
     return {
         "cluster_id": cid, "title": title, "category": "kitchen", "query": query,
         "url": f"https://amazon.com/dp/{cid}", "image": f"https://img.example.com/{cid}.jpg", "pillars": pillars,
-        "final": score, "confidence": 0.4, "rank_key": score, "reject_reasons": list(reasons),
+        "final": score, "confidence": confidence, "rank_key": score, "reject_reasons": list(reasons), "unfetched": [],
     }
 
 
@@ -155,7 +157,7 @@ def test_run_takes_radar_scores_and_llm_writes_only_copy(isolated_pool):
     assert first["estimated_margin_multiplier"] == 5.0 and first["margin_multiple"] == 8.5  # pricing is capped
     assert first["margin_source"] == "1688+amazon_estimate" and first["margin_verified"] is False
     assert "Herb" in second["english_name"] and second["name"] == "LeafOff"  # radar product keeps its identity
-    assert "estimated_margin_multiplier" not in second and second["margin_source"] == "unknown"
+    assert second["estimated_margin_multiplier"] == 4.0 and second["radar_category"] == "kitchen"
     assert "trend_score" not in third
 
     # another user gets the same products from the pool without an LLM call
@@ -182,6 +184,16 @@ def test_fewer_candidates_are_not_filled_and_empty_radar_fails(isolated_pool):
         _run(_make_agent([])[0])
 
 
+def test_candidates_without_a_margin_are_not_offered_and_the_log_says_why(isolated_pool):
+    isolated_pool[1]["pillars"]["margin"] = ws.PillarResult(details={"missing": "retail"})
+    isolated_pool[2]["confidence"] = 0.5  # stale data
+    res = _run(_make_agent([])[0])
+    assert [p["radar_cluster_id"] for p in res["products"]] == ["cl_oil"]
+    summary = next(log for log in res["logs"] if log.startswith("🔎"))
+    assert "1 namizəddə satış qiyməti tapılmadı" in summary and "1 namizəddə data əhatəsi azdır" in summary
+    assert any("marja 8.5x (təxmini)" in log for log in res["logs"])
+
+
 def test_rejected_pool_items_are_dropped(isolated_pool):
     _run(_make_agent([])[0])
     for r in isolated_pool:
@@ -203,7 +215,7 @@ def test_in_state_rejections_do_not_create_ledger_rows(isolated_pool):
 def test_approval_message_shows_score_margin_and_links():
     from workflows.pipeline import _score_lines
 
-    product = pr._score_fields(_result("cl_oil", "Oil Dispenser", "oil dispenser", 80, multiple=6.67))
+    product = pr._score_fields(_result("cl_oil", "Oil Dispenser", "oil dispenser", 80, multiple=6.67, confidence=0.4))
     text = "\n".join(_score_lines(product))
     assert "Bal: 80/100" in text and "data əhatəsi: 40%" in text
     assert "Trend: data yoxdur" in text and "Reklam: data yoxdur" in text

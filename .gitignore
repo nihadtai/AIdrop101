@@ -39,6 +39,7 @@ data/radar/shopify/
 data/radar/reports/
 data/radar/emails/
 data/radar/enrich_state.json
+data/radar/cj_match_samples.json
 data/radar/scheduler_state.json
 data/radar/brand_blocklist.json
 data/radar/worker_health.json
