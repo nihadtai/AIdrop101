@@ -308,6 +308,7 @@ def _score_fields(r: Dict[str, Any]) -> Dict[str, Any]:
         "radar_cluster_id": r["cluster_id"],
         "radar_title": r["title"],
         "radar_category": r.get("category") or "",
+        "market_country": r.get("market") or "US",
         "brand_guess": _brand_guess(r["title"]),
         "winning_score": r["final"],
         "research_score": r["final"],
@@ -465,6 +466,8 @@ class ProductResearchAgent(BaseAgent):
         try:
             user_id = (state.get("user_id") or "default_user").strip() or "default_user"
             category = (state.get("category", "") or "all").strip().lower()
+            # trend and shipping are for the user's market; sales signals and prices stay US
+            country = str(state.get("target_country") or "US").strip().upper() or "US"
 
             # Per-user exclusion list. Rejections are persisted by human_approval_product with their
             # real english_name, so in-state names are only added in memory (no duplicate DB rows).
@@ -478,6 +481,7 @@ class ProductResearchAgent(BaseAgent):
             pool = await self._pool_candidates(user_id, category, excluded)
             selection = await asyncio.to_thread(
                 winning_score.select_candidates, category, 3, excluded=excluded, first=list(pool),
+                country=country,
             )
             run_logs: List[str] = [f"🔎 1-ci Agent: {selection.summary()}."]
 

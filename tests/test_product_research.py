@@ -237,6 +237,17 @@ def test_in_state_rejections_do_not_create_ledger_rows(isolated_pool):
     assert [r["status"] for r in rows] == ["shown"] * 3
 
 
+def test_run_scores_for_the_users_market(isolated_pool, monkeypatch):
+    seen = []
+    for r in isolated_pool:
+        r["market"] = "GB"
+    monkeypatch.setattr(ws, "rank_candidates", lambda category, **k: seen.append(k.get("country")) or isolated_pool)
+    agent, _ = _make_agent([])
+    res = asyncio.run(agent.run({"user_id": "u1", "category": "kitchen", "target_country": "uk"}))
+    assert seen == ["UK"]  # winning_score maps the UI code to ISO GB
+    assert {p["market_country"] for p in res["products"]} == {"GB"}
+
+
 # ── approval message ─────────────────────────────────────────────────────────
 
 def test_approval_message_shows_score_margin_and_links():
@@ -249,6 +260,9 @@ def test_approval_message_shows_score_margin_and_links():
     assert "satış $39.99 / maya $6.00 = 6.67x" in text and "təxmindir" in text
     assert "https://amazon.com/dp/cl_oil" in text
     assert _score_lines({"name": "old item"}) == ["📊 Bal: data yoxdur"]
+    assert "🌍" not in text  # US market: nothing to say
+    product["market_country"] = "GB"
+    assert "🌍 Siqnal və qiymət: ABŞ · trend və çatdırılma: GB" in _score_lines(product)
 
 
 # ── Google Search Grounding gate (agents/base.py) ─────────────────────────────

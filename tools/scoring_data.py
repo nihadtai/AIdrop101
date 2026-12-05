@@ -21,7 +21,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from tools import apify_adapter, cj_dropshipping_tool, radar_common, radar_history
+from tools import apify_adapter, cj_dropshipping_tool, economics_config, radar_common, radar_history
 from tools.product_clusters import core_title, match_score
 from tools.supplier_scorer import compute_text_similarity
 
@@ -285,9 +285,11 @@ def pick_cj_supplier(
     return None
 
 
-def get_cj_freight(pid: str, cfg: Dict[str, Any], *, fetch: bool) -> Optional[float]:
-    """US shipping cost of the first variant of ``pid`` or ``None``."""
-    key = f"freight:{pid}"
+def get_cj_freight(pid: str, cfg: Dict[str, Any], *, fetch: bool, country: str = "US") -> Optional[float]:
+    """CJ shipping cost of the first variant of ``pid`` to ``country`` (UK = GB), or ``None``
+    (also when CJ has no line to that country)."""
+    country = economics_config.iso_country(country)
+    key = f"freight:{country}:{pid}"
     hit = _cache_get("cj_cache", key)
     if hit and _fresh(hit["fetched_at"], float(cfg.get("ttl_hours", 24))):
         return hit["payload"]
@@ -299,7 +301,7 @@ def get_cj_freight(pid: str, cfg: Dict[str, Any], *, fetch: bool) -> Optional[fl
     if not vid:
         return None
     time.sleep(float(cfg.get("request_delay_s", 1.2)))
-    freight = cj_dropshipping_tool.calculate_cj_freight(vid, "US")
+    freight = cj_dropshipping_tool.calculate_cj_freight(vid, country)
     if not freight or freight.get("shipping_usd") is None:
         return None
     _cache_put("cj_cache", key, freight["shipping_usd"], radar_common.utc_now_iso())

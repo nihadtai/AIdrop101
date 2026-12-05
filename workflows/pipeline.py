@@ -92,6 +92,9 @@ def _score_lines(product: Dict[str, Any]) -> List[str]:
         lines.append(f"💰 Marja: satış ${retail:.2f} / maya ${landed:.2f} = {multiple}x ({note})")
     else:
         lines.append("💰 Marja: data yoxdur")
+    market = str(product.get("market_country") or "US").upper()
+    if market != "US":  # Agent 1 scored for the user's market
+        lines.append(f"🌍 Siqnal və qiymət: ABŞ · trend və çatdırılma: {market}")
 
     # one link per kind of proof: ranking list, search trend, supplier
     for key, pick in (("velocity", 0), ("trend", 0), ("margin", -1)):

@@ -352,6 +352,54 @@ def test_margin_comes_first_and_trends_only_where_there_is_one(radar_dir, monkey
     assert all(out[cid]["unfetched"] == [] for cid in out)
 
 
+def test_market_country_picks_trend_geo_cj_line_and_1688_corridor(radar_dir, monkeypatch):
+    rh.add_observations([_amazon(7, 25, price=26.0), _amazon(0, 8, price=26.0), *[{
+        "source": "shopify", "item_key": "https://s.com/products/lint", "observed_at": (NOW - timedelta(days=d)).isoformat(),
+        "origin": "s.com", "best_rank": 3, "available": 1, "title": "Electric Lint Remover",
+        "url": "https://s.com/products/lint", "price": 45.0, "image": "https://cdn.shopify.com/lint.jpg",
+    } for d in (7, 0)]])
+    pc.update_clusters()
+    with rh.connect() as conn:
+        ids = {r["title"]: r["cluster_id"] for r in conn.execute("SELECT cluster_id, title FROM clusters")}
+    chopper, lint = ids["Manual Vegetable Chopper"], ids["Electric Lint Remover"]
+
+    monkeypatch.setattr(sd.cj_dropshipping_tool, "get_cj_access_token", lambda: "tok")
+    monkeypatch.setattr(sd.cj_dropshipping_tool, "search_cj_products_live", lambda q: [
+        {"id": "P1", "name": "Manual Vegetable Chopper Slicer", "product_cost_usd": 7.0, "listed_count": 150,
+         "order_link": "https://cj/p1"}] if "chopper" in q else [])
+    monkeypatch.setattr(sd.cj_dropshipping_tool, "get_cj_product_detail", lambda pid: {"variants": [{"vid": "V1"}]})
+    lines, geos, corridors = [], [], []
+    monkeypatch.setattr(sd.cj_dropshipping_tool, "calculate_cj_freight",
+                        lambda vid, cc: lines.append(cc) or {"shipping_usd": 4.5})
+    monkeypatch.setattr(s1688, "_fx_cny_per_usd", lambda: 7.0)
+    estimate = s1688.estimate_supplier
+    monkeypatch.setattr(s1688, "estimate_supplier", lambda q, r, c, country="US": corridors.append(country) or estimate(q, r, c, country))
+
+    def fake_run(actor, run_input, **kw):
+        if "trends" in actor:
+            geos.append(run_input["geo"])
+            series = [{"time": str(i), "value": [10 + i]} for i in range(60)]
+            return [{"searchTerm": t, "interestOverTime_timelineData": series} for t in run_input["searchTerms"]]
+        return [_block([14, 21, 28])]
+
+    monkeypatch.setattr(sd.apify_adapter, "run_actor", fake_run)
+    out = ws.evaluate_clusters([chopper, lint], fetch_trends=True, fetch_cj=True, fetch_freight=True,
+                               fetch_1688=True, now=NOW, country="UK")
+    assert lines == ["GB"] and geos == ["GB"] and corridors == ["GB"]  # UI code UK = ISO GB
+    assert {r["market"] for r in out.values()} == {"GB"}
+    assert out[chopper]["pillars"]["margin"].details["landed_cost_usd"] == 11.5  # $7 + CJ to GB $4.50
+    assert out[chopper]["pillars"]["trend"].available
+
+    # caches are per market: the US has neither the GB shipping line nor the GB trend
+    assert sd.get_cj_freight("P1", CFG["margin"], fetch=False, country="UK") == 4.5
+    assert sd.get_cj_freight("P1", CFG["margin"], fetch=False) is None
+    query = out[chopper]["query"]
+    assert sd.missing_trends([query], {**CFG["trend"], "geo": "GB"}) == []
+    assert sd.missing_trends([query], {**CFG["trend"], "geo": "US"}) == [query]
+    us = ws.evaluate_clusters([chopper], now=NOW)[chopper]
+    assert us["market"] == "US" and not us["pillars"]["trend"].available
+
+
 def test_catalog_price_without_an_amazon_price_needs_three_agreeing_stores(radar_dir):
     rows = [
         ("a.com", "1", "Premium Vegetable Chopper", 30.0),
@@ -635,7 +683,7 @@ def twelve_unchecked(monkeypatch):
     ranked = [_cand(f"c{i}", f"kitchen tool{i}", margin=False, unfetched=["cj"]) for i in range(12)]
     state = {"calls": [], "passing": set()}
 
-    def fake_score(ids, *, enrich=False, now=None):
+    def fake_score(ids, *, enrich=False, now=None, country="US"):
         assert enrich
         state["calls"].append(list(ids))
         return {cid: _cand(cid, f"kitchen tool{cid[1:]}", margin=cid in state["passing"]) for cid in ids}

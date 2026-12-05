@@ -37,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from tools import brand_blocklist, radar_common, radar_history, scoring_data, source_1688
+from tools import brand_blocklist, economics_config, radar_common, radar_history, scoring_data, source_1688
 from tools.product_clusters import CatalogIndex
 from tools.unit_economics import net_profit_at
 
@@ -671,10 +671,15 @@ def evaluate_clusters(
     fetch_freight: bool = False,
     fetch_1688: bool = False,
     now: Optional[datetime] = None,
+    country: str = "US",
 ) -> Dict[str, Dict[str, Any]]:
     """
     Compute all pillars for the clusters. Without the ``fetch_*`` flags only local data and
     caches are used (no network, no cost).
+
+    ``country`` is the market the products are sold to (UK = GB): the search trend, the CJ
+    shipping and the YunExpress line of a 1688 estimate are for it. Sales signals and retail
+    prices stay those of the US radar (Amazon.com, USD).
 
     The margin comes first: CJ (free quota), then a paid 1688 image search only where CJ has no
     supplier. Google Trends is then fetched only for clusters that have a margin (when the
@@ -697,6 +702,8 @@ def evaluate_clusters(
     catalog_stores = CatalogIndex()
     users = scoring_data.count_users_shown([c["title"] for c in clusters])
     margin_cfg, cfg_1688 = cfg["margin"], cfg["source_1688"]
+    market = economics_config.iso_country(country)
+    trend_cfg = {**cfg["trend"], "geo": market}
 
     from agents.product_research import SATURATED_PRODUCTS, _is_saturated  # lazy: agents import the LLM client
 
@@ -718,7 +725,7 @@ def evaluate_clusters(
                 quote, retail["price"], float(margin_cfg["min_cost_share"]), bool(margin_cfg["cj_relaxed_match"])
             )
         if supplier:
-            shipping = scoring_data.get_cj_freight(supplier["pid"], margin_cfg, fetch=fetch_freight)
+            shipping = scoring_data.get_cj_freight(supplier["pid"], margin_cfg, fetch=fetch_freight, country=market)
         # paid, so never for items already outside the dropshipping price range
         too_expensive = retail is not None and (retail.get("amazon_price") or 0) > float(margin_cfg["max_amazon_price_usd"])
         image = _search_image(obs) if retail and not supplier and not too_expensive else ""
@@ -734,7 +741,7 @@ def evaluate_clusters(
     for cid, found in found_1688.items():
         if found:
             d = costs[cid]
-            d["supplier"] = source_1688.estimate_supplier(found, d["retail"]["price"], cfg_1688)
+            d["supplier"] = source_1688.estimate_supplier(found, d["retail"]["price"], cfg_1688, market)
             d["fetched_at"] = found["fetched_at"] if d["supplier"] else d["fetched_at"]
     margins = {
         cid: margin_pillar(d["retail"], d["supplier"], d["shipping"], margin_cfg, d["fetched_at"])
@@ -742,19 +749,19 @@ def evaluate_clusters(
     }
 
     # 2. demand trend: from the cache for all, fetched only where it can still matter
-    trends = scoring_data.get_trends(list(queries.values()), cfg["trend"], fetch=False)
+    trends = scoring_data.get_trends(list(queries.values()), trend_cfg, fetch=False)
     margin_first = bool(cfg["final"].get("require_margin", True))
     wanted = [queries[cid] for cid in costs if margins[cid].available or not margin_first]
     if fetch_trends and wanted:
-        trends.update(scoring_data.get_trends(wanted, cfg["trend"], fetch=True))
-    trend_unknown = set(scoring_data.missing_trends(wanted, cfg["trend"]))
+        trends.update(scoring_data.get_trends(wanted, trend_cfg, fetch=True))
+    trend_unknown = set(scoring_data.missing_trends(wanted, trend_cfg))
 
     # 3. saturation and the result
     result: Dict[str, Dict[str, Any]] = {}
     for c in clusters:
         cid, obs, query = c["cluster_id"], c["observations"], queries[c["cluster_id"]]
         d = costs[cid]
-        trend = trend_pillar(trends.get(query), query, cfg["trend"])
+        trend = trend_pillar(trends.get(query), query, trend_cfg)
         reviews = [r["reviews"] for r in _latest_value(obs, "amazon", "reviews").values()]
         first_seen = min((t for r in obs if (t := radar_common.parse_iso(r["observed_at"]))), default=None)
         listed = [x["listed"] for x in scoring_data.strict_candidates(d["quote"])]
@@ -793,6 +800,7 @@ def evaluate_clusters(
             "url": url_rows[-1]["url"] if url_rows else "",
             "unfetched": unfetched,
             "brand_store_only": brand_store_only,
+            "market": market,
             "pillars": {
                 "velocity": velocity_pillar(obs, scans, recent[cid], cfg["velocity"], now),
                 "ads": ads_pillar(),
@@ -909,7 +917,7 @@ def _blocked_terms(cfg: Dict[str, Any], category: str, title: str) -> List[str]:
 
 
 def score_clusters(
-    cluster_ids: List[str], *, enrich: bool = False, now: Optional[datetime] = None
+    cluster_ids: List[str], *, enrich: bool = False, now: Optional[datetime] = None, country: str = "US"
 ) -> Dict[str, Dict[str, Any]]:
     """
     Pillars, final score, hard-gate ``reject_reasons`` and ``quality_reasons`` per cluster.
@@ -919,7 +927,8 @@ def score_clusters(
     cfg = load_scoring_config()
     brands = _blocked_brands(cfg)
     results = evaluate_clusters(
-        cluster_ids, fetch_trends=enrich, fetch_cj=enrich, fetch_freight=enrich, fetch_1688=enrich, now=now
+        cluster_ids, fetch_trends=enrich, fetch_cj=enrich, fetch_freight=enrich, fetch_1688=enrich, now=now,
+        country=country,
     )
     trademark = bool(cfg["final"].get("block_trademark_symbols"))
     for r in results.values():
@@ -944,6 +953,7 @@ def rank_candidates(
     enrich: int = 0,
     skip: Optional[Callable[[Dict[str, Any]], bool]] = None,
     now: Optional[datetime] = None,
+    country: str = "US",
 ) -> List[Dict[str, Any]]:
     """
     Every cluster of ``category`` ("all" = every category), best first: passing ones before
@@ -960,13 +970,13 @@ def rank_candidates(
     with radar_history.connect() as conn:
         ids = [r["cluster_id"] for r in conn.execute(sql, params)]
 
-    results = score_clusters(ids, now=now)
+    results = score_clusters(ids, now=now, country=country)
     if enrich > 0:
         top = [
             r["cluster_id"] for r in sorted(results.values(), key=_order)
             if not r["reject_reasons"] and not (skip and skip(r))
         ][:enrich]
-        results.update(score_clusters(top, enrich=True, now=now))
+        results.update(score_clusters(top, enrich=True, now=now, country=country))
     return sorted(results.values(), key=_order)
 
 
@@ -1015,6 +1025,7 @@ def select_candidates(
     first: Optional[List[str]] = None,
     enrich: bool = True,
     now: Optional[datetime] = None,
+    country: str = "US",
 ) -> Selection:
     """
     Up to ``limit`` candidates with different head nouns that pass the gates and the quality bar.
@@ -1032,12 +1043,12 @@ def select_candidates(
     fetch_limit = int(cfg["final"]["enrich_max"]) if enrich else 0
     sel = Selection()
 
-    ranked = rank_candidates(category, now=now)
+    ranked = rank_candidates(category, now=now, country=country)
     by_id = {r["cluster_id"]: r for r in ranked}
     first_ids = [cid for cid in dict.fromkeys(first or [])]
     outside = [cid for cid in first_ids if cid not in by_id]  # older or from another category
     if outside:
-        by_id.update(score_clusters(outside, now=now))
+        by_id.update(score_clusters(outside, now=now, country=country))
     front = sorted((by_id[cid] for cid in first_ids if cid in by_id), key=_order)
     queue: List[Dict[str, Any]] = []
     for r in front + [r for r in ranked if r["cluster_id"] not in set(first_ids)]:
@@ -1074,7 +1085,7 @@ def select_candidates(
         queue = deferred + queue
 
         ids = [r["cluster_id"] for r, fetch in group if fetch]
-        fresh = score_clusters(ids, enrich=True, now=now) if ids else {}
+        fresh = score_clusters(ids, enrich=True, now=now, country=country) if ids else {}
         sel.fetched += len(ids)
         for r, _ in group:
             r = fresh.get(r["cluster_id"], r)
@@ -1162,12 +1173,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="top N namizəd üçün trend/CJ/1688 datasını çək (ödənişli Apify, CJ kvotası)")
     parser.add_argument("--select", action="store_true",
                         help="Agent 1-in seçimini yalnız keşdəki datayla göstər (pulsuz)")
+    parser.add_argument("--country", default="US",
+                        help="satış bazarı: trend və çatdırılma bu ölkə üçündür (UK = GB); siqnal və qiymət ABŞ-dandır")
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")  # Windows consoles default to a legacy code page
 
     if args.select:
-        sel = select_candidates(args.category, enrich=False)
+        sel = select_candidates(args.category, enrich=False, country=args.country)
         print(f"{args.category}: {sel.summary()}\n")
         for position, r in enumerate(sel.picked, 1):
             print(format_candidate(position, r, args.explain))
@@ -1175,7 +1188,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  düşdü: {d['title'][:70]} | {'; '.join(d['reasons'])}")
         return 0 if sel.picked else 1
 
-    ranked = rank_candidates(args.category, enrich=args.enrich)
+    ranked = rank_candidates(args.category, enrich=args.enrich, country=args.country)
     if not ranked:
         print(f"'{args.category}' üçün radarda təzə namizəd yoxdur: radar skanı lazımdır.")
         return 1
