@@ -140,9 +140,9 @@ def main(argv=None) -> int:
     parser.add_argument("domains", nargs="*")
     parser.add_argument("--file")
     parser.add_argument("--json", dest="json_path")
-    args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8")  # before argparse: Azerbaijani help on a legacy code page
+    args = parser.parse_args(argv)
 
     stores = [(d.lower(), "") for d in args.domains] + (_read_file(args.file) if args.file else [])
     if not stores:

@@ -58,6 +58,8 @@ def _event_price(event: Dict[str, Any], tier: str) -> Optional[float]:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")  # Windows consoles use a legacy code page
     token = apify_adapter.get_token()
     if not token:
         print("APIFY_TOKEN təyin edilməyib.")

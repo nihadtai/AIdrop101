@@ -302,6 +302,8 @@ def main(argv=None) -> int:
     mode.add_argument("--loop", action="store_true", help="dövrləri fasiləsiz işlət")
     parser.add_argument("--category", help="yalnız bu kateqoriya (--once ilə)")
     parser.add_argument("--interval", type=int, default=3600, help="dövrlər arası saniyə (--loop ilə)")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")  # before argparse: Azerbaijani help on a legacy code page
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:  # the keys (Telegram, Apify, CJ) live in the project's .env, as for the webapp
@@ -310,8 +312,6 @@ def main(argv=None) -> int:
         load_dotenv(radar_common.PROJECT_ROOT / ".env")
     except ImportError:
         pass
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
 
     if args.once:
         cycle = run_cycle(args.category)

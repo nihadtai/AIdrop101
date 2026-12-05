@@ -1175,9 +1175,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="Agent 1-in seçimini yalnız keşdəki datayla göstər (pulsuz)")
     parser.add_argument("--country", default="US",
                         help="satış bazarı: trend və çatdırılma bu ölkə üçündür (UK = GB); siqnal və qiymət ABŞ-dandır")
-    args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")  # Windows consoles default to a legacy code page
+        sys.stdout.reconfigure(encoding="utf-8")  # before argparse: Azerbaijani help on a legacy code page
+    args = parser.parse_args(argv)
 
     if args.select:
         sel = select_candidates(args.category, enrich=False, country=args.country)

@@ -143,9 +143,9 @@ def main(argv=None) -> int:
     c.add_argument("--queries", type=int, default=15)
     c.add_argument("--per-query", type=int, default=8)
     sub.add_parser("evaluate")
-    args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8")  # before argparse: Azerbaijani help on a legacy code page
+    args = parser.parse_args(argv)
     return collect(args.queries, args.per_query) if args.command == "collect" else evaluate()
 
 

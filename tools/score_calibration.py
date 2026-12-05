@@ -209,9 +209,9 @@ def report(orders_db: Optional[str] = None, bands: Sequence[int] = BANDS) -> Dic
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Qalib məhsul balının kalibrasiya hesabatı")
     parser.add_argument("--json", action="store_true", help="hesabatı JSON kimi çıxar")
-    args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8")  # before argparse: Azerbaijani help on a legacy code page
+    args = parser.parse_args(argv)
 
     rep = report()
     if args.json:
