@@ -396,7 +396,14 @@
     ]
   },
   "apify": {
-    "monthly_budget_usd": 20,
+    "_comment": "Apify FREE plan: $5 per billing cycle. A run starts only if the account's real usage (GET /v2/users/me/limits) + the run's cap stays under min(monthly_budget_usd, account limit) - reserve_usd. purpose_caps limit each use per cycle; movers is 0 while Movers is off (raise it when you enable Movers). Prices: scripts/apify_price_check.py.",
+    "monthly_budget_usd": 5.0,
+    "reserve_usd": 0.5,
+    "purpose_caps": {
+      "1688": 3.0,
+      "trends": 1.5,
+      "movers": 0.0
+    },
     "movers": {
       "enabled": false,
       "actor": "santamaria-automations~amazon-bestsellers-scraper",
@@ -416,8 +423,11 @@
       "actor": "apify~google-trends-scraper",
       "geo": "US",
       "ttl_hours": 72,
-      "per_result_usd": 0.003,
-      "backup_actor": "unitbytes~google-trends-scraper"
+      "start_usd": 0.00005,
+      "per_result_usd": 0.006,
+      "backup_actor": "unitbytes~google-trends-scraper",
+      "backup_start_usd": 0.00005,
+      "backup_per_result_usd": 0.00045
     },
     "margin": {
       "amazon_to_dtc_uplift": 1.5,

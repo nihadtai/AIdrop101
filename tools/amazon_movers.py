@@ -107,6 +107,7 @@ def _fetch_from_actor(slug: str, cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
         max_charge_usd=float(cfg["start_usd"]) + max_results * float(cfg["per_result_usd"]),
         start_usd=float(cfg["start_usd"]),
         per_result_usd=float(cfg["per_result_usd"]),
+        purpose="movers",
     )
     items = [item for item in (normalise_row(r, marketplace) for r in rows) if item]
     if not items:

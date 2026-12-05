@@ -77,6 +77,7 @@ def search_by_image(image_url: str, cfg: Dict[str, Any], *, fetch: bool) -> Opti
             start_usd=float(cfg.get("start_usd", 0.01)),
             per_result_usd=float(cfg.get("per_image_usd", 0.005)),
             timeout_s=int(cfg.get("timeout_s", 240)),
+            purpose="1688",
         )
     except apify_adapter.ApifyError as e:
         logger.warning(f"1688 image search not run: {e}")

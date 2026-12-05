@@ -48,14 +48,17 @@ DEFAULTS: Dict[str, Any] = {
     },
     "trend": {
         "enabled": True,
+        # Apify FREE-tier prices, checked with scripts/apify_price_check.py
         "actor": "apify~google-trends-scraper",
+        "start_usd": 0.00005,
+        "per_result_usd": 0.006,
         "backup_actor": "unitbytes~google-trends-scraper",
+        "backup_start_usd": 0.00005,
         "backup_per_result_usd": 0.00045,
         "geo": "US",
         "time_range": "today 3-m",
         "ttl_hours": 72,
         "batch_size": 20,
-        "per_result_usd": 0.003,
         "recent_days": 28,
         "min_points": 45,
         "past_peak_ratio": 0.5,
@@ -81,6 +84,10 @@ DEFAULTS: Dict[str, Any] = {
     "source_1688": {                      # used only when CJ has no supplier
         "enabled": True,
         "actor": "crawleast~1688-image-search-scraper",
+        "start_usd": 0.01,                # run base fee
+        "per_image_usd": 0.005,           # image search event
+        "max_charge_usd": 0.05,
+        "timeout_s": 240,
         "max_results": 8,
         "top_matches": 5,
         "min_matches": 3,

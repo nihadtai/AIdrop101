@@ -74,14 +74,16 @@ def _parse_trend_item(item: Dict[str, Any]) -> List[float]:
 
 
 def _run_primary_trends(batch: List[str], geo: str, cfg: Dict[str, Any]) -> Dict[str, List[float]]:
-    per_result = float(cfg.get("per_result_usd", 0.003))
+    per_result = float(cfg.get("per_result_usd", 0.006))
+    start = float(cfg.get("start_usd", 0.00005))
     items = apify_adapter.run_actor(
         cfg.get("actor", "apify~google-trends-scraper"),
         {"searchTerms": batch, "isMultiple": False, "geo": geo, "timeRange": cfg.get("time_range", "today 3-m")},
-        max_charge_usd=len(batch) * per_result + 0.02,
-        start_usd=0.0,
+        max_charge_usd=start + len(batch) * per_result + 0.01,
+        start_usd=start,
         per_result_usd=per_result,
         timeout_s=int(cfg.get("timeout_s", 290)),
+        purpose="trends",
     )
     by_term = {
         str(i.get("searchTerm") or i.get("inputUrlOrTerm") or "").strip().lower(): _parse_trend_item(i)
@@ -119,9 +121,10 @@ def _run_backup_trends(batch: List[str], geo: str, cfg: Dict[str, Any]) -> Dict[
          "predefined_timeframe": cfg.get("time_range", "today 3-m"),
          "geo_selection_type": "Common Countries", "common_geo": geo},
         max_charge_usd=len(batch) * 95 * per_result + 0.02,
-        start_usd=0.00005,
+        start_usd=float(cfg.get("backup_start_usd", 0.00005)),
         per_result_usd=per_result,
         timeout_s=int(cfg.get("timeout_s", 290)),
+        purpose="trends",
     )
     return _require_known_shape(items, batch, _parse_backup_items(items, batch))
 

@@ -133,28 +133,4 @@ def test_agent_tool_includes_movers(env, monkeypatch):
     json.loads(tt.search_amazon_bestsellers("viral trending products"))
     assert len(calls) == 1
 
-
-def test_budget_guard_and_ledger(tmp_path, monkeypatch):
-    monkeypatch.setattr(rc, "RADAR_DATA_DIR", tmp_path)
-    monkeypatch.setattr(rc, "load_radar_config", lambda: {"apify": {"monthly_budget_usd": 0.05}})
-    monkeypatch.setattr(aa, "get_token", lambda: "secret-token")
-    seen: dict = {}
-
-    class _Resp:
-        status_code = 201
-        text = ""
-
-        def json(self):
-            return [{}] * 30
-
-    def fake_post(url, **kw):
-        seen.update(url=url, **kw)
-        return _Resp()
-
-    monkeypatch.setattr(aa.httpx, "post", fake_post)
-    kw = dict(max_charge_usd=0.031, start_usd=0.001, per_result_usd=0.001)
-    aa.run_actor("u~a", {}, **kw)
-    assert "secret-token" not in seen["url"] and seen["headers"]["Authorization"] == "Bearer secret-token"
-    assert aa.spent_this_month() == pytest.approx(0.031)
-    with pytest.raises(aa.ApifyError):
-        aa.run_actor("u~a", {}, **kw)  # 0.031 + 0.031 > 0.05
+# The Apify budget guard and ledger are tested in tests/test_apify_adapter.py.
