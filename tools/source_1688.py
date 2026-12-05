@@ -6,7 +6,8 @@ Used only when CJ has no supplier. The Amazon product photo is searched on 1688.
 
 Visual similarity does not prove it is the same product (the actor says so itself) and the
 titles are Chinese, so the result is always an *estimate*: the median price of the closest
-matches, rejected when their prices disagree too much, plus an assumed landed-cost markup.
+matches, rejected when their prices disagree too much, plus the landed cost of the shared
+3PL -> YunExpress model (``tools.cargo_3pl``, values in ``config/economics.json``).
 
 One image per run: the output does not document which block belongs to which input image,
 and a mixed-up supplier would invent a margin.
@@ -16,9 +17,10 @@ from __future__ import annotations
 
 import logging
 import statistics
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
-from tools import apify_adapter, radar_common
+from tools import apify_adapter, economics_config, radar_common
+from tools.cargo_3pl import calculate_1688_yunexpress_landed_cost
 from tools.scoring_data import _cache_get, _cache_put, _fresh
 
 logger = logging.getLogger(__name__)
@@ -97,15 +99,22 @@ def search_by_image(image_url: str, cfg: Dict[str, Any], *, fetch: bool) -> Opti
 
 
 def _fx_cny_per_usd() -> float:
-    from tools.sourcing_tools import get_live_fx_rates  # lazy: heavy module
+    try:
+        from tools.sourcing_tools import get_live_fx_rates  # lazy: heavy module
 
-    return float(get_live_fx_rates()["CNY"])
+        return float(get_live_fx_rates()["CNY"])
+    except Exception as e:  # the FX helper has its own fallback; this guards the import
+        logger.debug(f"FX rate fallback: {e}")
+        return economics_config.fx_fallback()
 
 
-def estimate_supplier(quote: Dict[str, Any], retail: Optional[float], cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def estimate_supplier(
+    quote: Dict[str, Any], retail: Optional[float], cfg: Dict[str, Any], country: str = "US"
+) -> Optional[Dict[str, Any]]:
     """
     Landed-cost estimate from the closest visual matches, or ``None`` when there are too few
-    or their prices are too far apart to be the same product.
+    or their prices are too far apart to be the same product. ``country`` picks the
+    YunExpress line; the product weight is unknown, so the configured default weight is used.
     """
     if not retail:
         return None
@@ -120,18 +129,23 @@ def estimate_supplier(quote: Dict[str, Any], retail: Optional[float], cfg: Dict[
         return None
 
     cny = statistics.median(prices)
-    cost = cny / _fx_cny_per_usd()
+    fx = _fx_cny_per_usd()
+    cost = cny / fx
     if not retail * float(cfg.get("min_cost_share", 0.02)) <= cost < retail:
         return None
-    markup = cost * (float(cfg.get("agent_fee_pct", 0.08)) + float(cfg.get("import_duty_pct", 0.30)))
-    extras = markup + float(cfg.get("domestic_shipping_usd", 0.5)) + float(cfg.get("intl_shipping_usd", 5.0))
+    landed = calculate_1688_yunexpress_landed_cost(cny, fx_cny_per_usd=fx, target_country=country)
+    breakdown = landed["cost_breakdown"]
     closest = min(usable, key=lambda c: abs(c["price_cny"] - cny))
     return {
         "source": "1688",
         "pid": closest["offer_id"],
         "url": closest["url"],
-        "cost": round(cost, 2),
-        "extras_usd": round(extras, 2),  # shipping, agent fee and duty (assumed)
+        "cost": breakdown["factory_usd"],
+        # China freight, 3PL agent fee, YunExpress line and duty (assumed, see config/economics.json)
+        "extras_usd": round(breakdown["total_landed_cost_usd"] - breakdown["factory_usd"], 2),
+        "shipping_usd": landed["shipping_cost"],
+        "line": landed["logistic_line"],
+        "country": economics_config.iso_country(country),
         "price_cny": round(cny, 2),
         "matches": len(usable),
     }

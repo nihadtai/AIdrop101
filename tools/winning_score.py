@@ -88,11 +88,7 @@ DEFAULTS: Dict[str, Any] = {
         "max_moq": 10,
         "min_cost_share": 0.02,
         "ttl_hours": 168,
-        # landed-cost assumptions, not quotes: adjust to the real agent/3PL and tariff
-        "domestic_shipping_usd": 0.5,
-        "agent_fee_pct": 0.08,
-        "import_duty_pct": 0.30,
-        "intl_shipping_usd": 5.0,
+        # landed cost (3PL agent, China freight, YunExpress line, duty): config/economics.json
     },
     "saturation": {
         "block_score": 85,
@@ -432,7 +428,7 @@ def margin_pillar(
     if source == "1688":
         cost_text = (
             f"1688 təxmini: {supplier['matches']} oxşar şəklin medianı ¥{supplier['price_cny']:g} = ${cost:.2f}, "
-            f"üstəgəl çatdırılma/agent/rüsum fərziyyəsi ${shipping:.2f} = {multiple}x"
+            f"üstəgəl Çin daxili çatdırılma, 3PL agent haqqı və YunExpress ${shipping:.2f} = {multiple}x"
         )
     else:
         ship_note = " (çatdırılma təxminidir)" if shipping_estimated else ""

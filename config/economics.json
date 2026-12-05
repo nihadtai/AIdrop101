@@ -1,0 +1,28 @@
+{
+  "_comment": "Dropshipping cost assumptions shared by Agent 1 (winning score, 1688 estimate) and Agent 2 (sourcing, 3PL landed cost). Replace with real quotes when you have them. Loaded by tools/economics_config.py; a missing key falls back to the code default.",
+  "fx_fallback_cny_per_usd": 7.15,
+  "marketing": {
+    "_comment": "Ad cost per sale (share of the selling price) and payment fees (Stripe/Shopify).",
+    "cpa_share": 0.28,
+    "gateway_pct": 0.029,
+    "gateway_fixed_usd": 0.30
+  },
+  "sourcing_1688": {
+    "_comment": "1688 -> HyperSKU/SourcinBox 3PL -> YunExpress -> customer. import_duty_pct 0 = DDP line (duty included in the freight price); set e.g. 30 if you ship DAP and pay the duty yourself.",
+    "agent_fee_pct": 5.0,
+    "handling_fee_usd": 0.80,
+    "cn_domestic_cny": 6.0,
+    "import_duty_pct": 0.0,
+    "default_weight_kg": 0.35
+  },
+  "yunexpress_corridors": {
+    "_comment": "Tracked air line per destination: base_usd + per_kg_usd * weight. Keys are ISO country codes (UK is GB).",
+    "US": {"base_usd": 3.40, "per_kg_usd": 9.20, "days": "6-9 days", "line": "YunExpress Standard US"},
+    "GB": {"base_usd": 3.10, "per_kg_usd": 8.40, "days": "5-8 days", "line": "YunExpress UK Direct"},
+    "DE": {"base_usd": 3.20, "per_kg_usd": 8.60, "days": "6-9 days", "line": "YunExpress EU IOSS"},
+    "FR": {"base_usd": 3.25, "per_kg_usd": 8.70, "days": "6-9 days", "line": "YunExpress EU IOSS"},
+    "CA": {"base_usd": 3.60, "per_kg_usd": 9.60, "days": "7-11 days", "line": "YunExpress Canada Line"},
+    "AU": {"base_usd": 3.30, "per_kg_usd": 8.90, "days": "6-10 days", "line": "YunExpress AU Direct"},
+    "AZ": {"base_usd": 3.50, "per_kg_usd": 7.50, "days": "7-12 days", "line": "YunExpress / Air Cargo AZ"}
+  }
+}

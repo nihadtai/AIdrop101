@@ -10,6 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import tools.economics_config as ec
 import tools.product_clusters as pc
 import tools.radar_common as rc
 import tools.radar_history as rh
@@ -20,6 +21,12 @@ import tools.winning_score as ws
 
 NOW = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
 CFG = ws.DEFAULTS
+
+
+@pytest.fixture(autouse=True)
+def economics_defaults(tmp_path, monkeypatch):
+    """Cost assumptions from the code defaults, not from the editable config/economics.json."""
+    monkeypatch.setattr(ec, "ECONOMICS_PATH", tmp_path / "no_economics.json")
 
 
 @pytest.fixture
@@ -328,10 +335,16 @@ def test_1688_search_is_cached_and_estimates_landed_cost(radar_dir, monkeypatch)
     assert len(calls) == 1 and calls[0]["imageUrls"] == ["https://img/x.jpg"]
 
     supplier = s1688.estimate_supplier(quote, 39.0, cfg)
-    assert supplier["cost"] == 3.0 and supplier["extras_usd"] == 6.64  # 3*0.38 + 0.5 + 5.0
+    # ¥21 / 7 = $3.00; + ¥6 China freight $0.86 + agent 5% + $0.80 = $0.95 + YunExpress US 3.40 + 0.35kg * 9.20 = $6.62
+    assert supplier["cost"] == 3.0 and supplier["extras_usd"] == 8.43
+    assert supplier["country"] == "US" and supplier["shipping_usd"] == 6.62
     m = ws.margin_pillar({"price": 39.0, "source": "amazon_estimate"}, supplier, None, CFG["margin"])
     assert m.available and m.partial and m.details["margin_verified"] is False
-    assert m.details["margin_multiple"] == 4.05 and m.details["supplier_hint"]["offer_id"]
+    assert m.details["landed_cost_usd"] == 11.43
+    assert m.details["margin_multiple"] == 3.41 and m.details["supplier_hint"]["offer_id"]
+
+    uk = s1688.estimate_supplier(quote, 39.0, cfg, country="UK")  # UI code UK = ISO GB line
+    assert uk["country"] == "GB" and uk["shipping_usd"] == 6.04  # 3.10 + 0.35 * 8.40
 
 
 @pytest.mark.parametrize("prices, extra", [

@@ -1,5 +1,6 @@
 """
 Dropshipping unit economics, shared by Agent 2 (sourcing) and the winning-product score.
+Ad cost (CPA) and payment fees come from ``config/economics.json`` -> ``marketing``.
 """
 
 from __future__ import annotations
@@ -7,18 +8,17 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, Optional
 
-CPA_SHARE = 0.28            # ad cost per sale as a share of the selling price
-GATEWAY_PCT = 0.029         # Stripe/Shopify
-GATEWAY_FIXED_USD = 0.30
+from tools import economics_config
 
 
 def gateway_fee(selling_price: float) -> float:
-    return round(selling_price * GATEWAY_PCT + GATEWAY_FIXED_USD, 2)
+    m = economics_config.marketing()
+    return round(selling_price * m["gateway_pct"] + m["gateway_fixed_usd"], 2)
 
 
 def net_profit_at(selling_price: float, landed_usd: float) -> float:
     """Net profit per unit when selling at a *known* price."""
-    cpa = round(selling_price * CPA_SHARE, 2)
+    cpa = round(selling_price * economics_config.marketing()["cpa_share"], 2)
     return round(selling_price - (landed_usd + cpa + gateway_fee(selling_price)), 2)
 
 
@@ -60,10 +60,11 @@ def compute_unit_economics(
         applied_mult = tiered_mult
 
     # Guardrail: keep at least 45% gross profit ratio after landed + payment gateway costs
-    min_safe_sell = (landed + GATEWAY_FIXED_USD) / max(1.0 - CPA_SHARE - GATEWAY_PCT - 0.141, 0.45)  # ensures >=14.1% net after 28% CPA + fees (>=45% gross margin)
+    m = economics_config.marketing()
+    min_safe_sell = (landed + m["gateway_fixed_usd"]) / max(1.0 - m["cpa_share"] - m["gateway_pct"] - 0.141, 0.45)  # ensures >=14.1% net after CPA + fees (>=45% gross margin)
     raw_sell = max(landed * applied_mult, min_safe_sell if margin_mult is not None else 0.0)
     selling_price = max(19.99, round(math.floor(raw_sell) + 0.99, 2))
-    est_cpa = round(selling_price * CPA_SHARE, 2)
+    est_cpa = round(selling_price * m["cpa_share"], 2)
     gw_fee = gateway_fee(selling_price)
     be_cpa = selling_price - landed - gw_fee
     be_roas = round(selling_price / be_cpa, 2) if be_cpa > 0 else 0.0

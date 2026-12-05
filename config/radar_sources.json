@@ -429,10 +429,7 @@
       "enabled": true,
       "actor": "crawleast~1688-image-search-scraper",
       "max_results": 8,
-      "domestic_shipping_usd": 0.5,
-      "agent_fee_pct": 0.08,
-      "import_duty_pct": 0.3,
-      "intl_shipping_usd": 5.0
+      "_comment": "Landed cost (3PL agent fee, China freight, YunExpress line, duty) comes from config/economics.json, shared with Agent 2."
     },
     "saturation": {
       "block_score": 85,
