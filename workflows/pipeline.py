@@ -101,6 +101,56 @@ def _score_lines(product: Dict[str, Any]) -> List[str]:
     return lines
 
 
+def _brand_decision(
+    state: ECommerceState, products: List[Dict[str, Any]], decision_str: str, decision: Dict[str, Any]
+) -> dict:
+    """"Brenddir" on product N: its brand term joins the blocklist the winning score checks, and the
+    product leaves the list together with every other shown product that has the term. The approval
+    screen opens again with the rest; when none is left, Agent 1 searches anew."""
+    from tools import brand_blocklist, radar_common
+    from tools.discovery_pool import mark_products_for_user
+
+    user_id = (state.get("user_id") or "default_user").strip() or "default_user"
+    shown = products[:3]
+    parts = decision_str.split("_")
+    idx = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+    marked = shown[idx] if idx < len(shown) else (shown[0] if shown else {})
+    raw = str(decision.get("brand_term") or marked.get("brand_guess") or "").strip()
+    example = str(marked.get("radar_title") or marked.get("name") or "")
+    term = brand_blocklist.add_term(raw, added_by=user_id, example=example) if raw else ""
+
+    def has_term(product: Dict[str, Any]) -> bool:
+        text = f"{product.get('radar_title') or ''} {product.get('name') or ''}"
+        return bool(term) and bool(radar_common.contains_any(text, [term]))
+
+    gone = [p for p in shown if p is marked or has_term(p)]
+    remaining = [p for p in products if not any(p is g for g in gone)]
+    try:
+        if gone:
+            mark_products_for_user(user_id, gone, status="rejected")
+    except Exception as pool_err:
+        logger.debug(f"Discovery pool status update note: {pool_err}")
+
+    names = [p.get("name", "") for p in gone]
+    if term:
+        note = f"'{term}' brend siyahısına əlavə edildi"
+    elif raw:
+        note = f"'{raw}' brend termini kimi qəbul olunmadı (çox qısa, çox uzun və ya ümumi sözdür)"
+    else:
+        note = "brend termini verilmədi"
+    after = "qalan məhsullar yenidən göstərilir" if remaining else "yeni məhsullar axtarılacaq"
+    return {
+        "products": remaining,
+        "pending_approval": None,
+        "human_approvals": [{
+            "step": "product_approval", "decision": decision_str,
+            "product_name": marked.get("name", ""), "brand_term": term,
+        }],
+        "rejected_products": names,
+        "logs": [f"[HumanApproval] Brend: {note}; çıxarıldı: {', '.join(n for n in names if n) or '-'}; {after}."],
+    }
+
+
 def human_approval_product(state: ECommerceState) -> dict:
     """Interrupt the graph so a human can review the 3 discovered winning products and pick one."""
     products = state.get("products", [])
@@ -128,7 +178,8 @@ def human_approval_product(state: ECommerceState) -> dict:
         f"🔍 **1-ci Agent: {len(product_summaries)} Namizəd Məhsul Tapıldı!**\n\n"
         + "\n\n".join(product_summaries)
         + "\n\n"
-        "👉 **Qərarınız:** Məhsullardan birini seçmək üçün **approved** (təsdiq), hamısını rədd edib yeni axtarış üçün **rejected** (rədd) seçin."
+        "👉 **Qərarınız:** Məhsullardan birini seçmək üçün **approved** (təsdiq), hamısını rədd edib yeni axtarış üçün **rejected** (rədd) seçin. "
+        "Brend məhsulu **Brenddir** ilə işarələyin: brend bloklanır, məhsul siyahıdan çıxır."
     )
 
     # Try to get the researched product name from the last decision or current selected product
@@ -147,6 +198,9 @@ def human_approval_product(state: ECommerceState) -> dict:
         decision_str = decision.get("decision", "approved_0").strip().lower()
     else:
         decision_str = str(decision).strip().lower()
+
+    if decision_str.startswith("brand"):
+        return _brand_decision(state, products, decision_str, decision if isinstance(decision, dict) else {})
 
     selected_product = None
     if decision_str.startswith("approved") or decision_str.startswith("research"):
@@ -1008,12 +1062,16 @@ def _last_decision(state: ECommerceState) -> str:
     return ""
 
 
-def route_after_product_approval(state: ECommerceState) -> Literal["market_research", "reset_product_cycle", "sourcing"]:
+def route_after_product_approval(
+    state: ECommerceState,
+) -> Literal["market_research", "reset_product_cycle", "sourcing", "human_approval_product"]:
     decision = _last_decision(state)
     if decision.startswith("research"):
         return "market_research"
     if decision.startswith("approved"):
         return "sourcing"
+    if decision.startswith("brand") and state.get("products"):
+        return "human_approval_product"  # the rest of the shown products, without the brand
     return "reset_product_cycle"
 
 
@@ -1191,6 +1249,7 @@ def build_pipeline(
             "market_research": "market_research",
             "reset_product_cycle": "reset_product_cycle",
             "sourcing": "sourcing",
+            "human_approval_product": "human_approval_product",
         },
     )
     graph.add_edge("market_research", "human_approval_product")

@@ -132,7 +132,9 @@ def fetch_store(domain: str, http: PoliteSession, cfg: Dict[str, Any]) -> Dict[s
         result["error"] = f"{type(e).__name__}: {e}"
         return result
 
-    if cfg.get("try_best_selling_rank", True):
+    # brand shops rate-limit the second request, so by default it is made for dropship stores only
+    dropship = {str(d).lower().strip() for d in cfg.get("dropship_stores") or []}
+    if cfg.get("try_best_selling_rank", True) or domain.lower().strip() in dropship:
         try:
             r = http.get(
                 f"https://{domain}/collections/all/products.json?limit=50&sort_by=best-selling"

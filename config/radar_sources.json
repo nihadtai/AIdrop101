@@ -374,6 +374,8 @@
     "per_host_delay_s": 1.5,
     "products_per_store": 250,
     "try_best_selling_rank": false,
+    "_dropship_comment": "Stores that sell sourced (non-brand) products. A cluster seen only in other tracked stores comes from brand shops and is not offered; their prices still count. Best-selling order is read for these stores even when try_best_selling_rank is false. A store listed here must also be in its category list, which decides what is scanned.",
+    "dropship_stores": [],
     "new_product_days": 7,
     "price_sweet_spot": [
       20,
@@ -443,7 +445,13 @@
     },
     "saturation": {
       "block_score": 85,
-      "block_min_stores": 10
+      "block_min_stores": 10,
+      "_known_saturated_comment": "Products that went viral in 2020-2023. A candidate is dropped when its title has every word of one phrase.",
+      "known_saturated": [
+        "flame diffuser", "galaxy projector", "astronaut projector", "star projector",
+        "led face mask", "spine stretcher", "back stretcher", "moon lamp", "posture corrector",
+        "crystal hair eraser", "hair eraser", "self stirring mug"
+      ]
     },
     "ads": {
       "enabled": false,
@@ -463,7 +471,45 @@
       "require_margin": true,
       "enrich_batch": 3,
       "enrich_max": 9,
-      "exclude_brands": ["echo dot", "echo show", "echo pop", "fire tv", "fire hd", "blink", "ring doorbell", "jbl", "anker", "soundcore", "roku", "beats", "logitech", "sandisk", "tp-link", "kasa", "airtag", "google nest", "amazon fire", "amazon smart"]
+      "_brands_comment": "A title that contains a brand (exclude_brands, amazon.exclude_brands and the terms marked with 'Brenddir' in data/radar/brand_blocklist.json), an unsellable term (exclude_terms; exclude_terms_by_category for one category) or a ® / ™ sign is never offered. Words match whole, case-insensitive. Beauty keeps tools and devices only (a title with a keep_terms_by_category word, such as a foundation brush, stays): cosmetics need brand trust and a safety file.",
+      "exclude_brands": [
+        "echo dot", "echo show", "echo pop", "fire tv", "fire hd", "blink", "ring doorbell", "jbl",
+        "anker", "soundcore", "roku", "beats", "logitech", "sandisk", "tp-link", "kasa", "airtag",
+        "google nest", "amazon fire", "amazon smart", "amazon echo", "ring battery doorbell",
+        "ring video doorbell", "ring indoor cam", "ring stick up cam", "ring floodlight",
+        "ring spotlight", "google pixel", "oura", "shokz", "kodak", "fujifilm", "instax",
+        "insignia", "life360", "hatch restore", "levoit", "dreo", "bee frontier", "hydrojug", "our place",
+        "sodastream", "nutribullet", "crock-pot", "frost buddy", "medicube", "anua", "laneige",
+        "la roche-posay", "e.l.f.", "lancôme", "lancome", "estée lauder", "estee lauder",
+        "erborian", "covergirl", "victoria's secret", "burt's bees", "vaseline", "pantene", "eos",
+        "chapstick", "tree hut", "mighty patch", "hero cosmetics", "starface", "celimax",
+        "haruharu", "illiyoon", "klairs", "ogee", "manucurist", "clean skin club", "byoma",
+        "biodance", "sol de janeiro", "ole henriksen", "revolution", "dr. squatch", "kitsch",
+        "hanes", "carhartt", "beckham hotel collection", "bonnie plants", "bugmd", "band-aid",
+        "dr. elsey", "dr elsey", "temptations", "gaiam", "dragon shield", "topps", "youtooz",
+        "febreze", "cerakote"
+      ],
+      "exclude_terms": [
+        "officially licensed", "disney", "marvel", "star wars", "harry potter",
+        "pokemon", "nfl", "nba", "mlb", "nhl", "ncaa", "fifa", "supplement", "vitamin", "gummies",
+        "gift card"
+      ],
+      "exclude_terms_by_category": {
+        "beauty": [
+          "perfume", "eau de", "parfum", "fragrance", "cologne", "serum", "cream", "moisturizer",
+          "lotion", "body butter", "balm", "lip", "lipstick", "mascara", "foundation", "concealer",
+          "eyeliner", "eyeshadow", "sunscreen", "spf", "shampoo", "conditioner", "toner",
+          "cleanser", "essence", "bar soap", "hand soap", "body wash", "nail polish"
+        ]
+      },
+      "keep_terms_by_category": {
+        "beauty": [
+          "brush", "brushes", "sponge", "applicator", "organizer", "holder", "stand", "mirror", "device",
+          "machine", "tool", "tools", "roller", "dispenser", "stencil", "rack", "dryer", "straightener",
+          "curler", "trimmer", "shaver", "epilator", "massager", "steamer", "wand"
+        ]
+      },
+      "block_trademark_symbols": true
     },
     "scheduler": {
       "enabled": false,
@@ -587,5 +633,24 @@
       "treats",
       "medicine"
     ]
+  },
+  "agent1": {
+    "_comment": "viral_category_terms: English pattern -> 1688 category noun, used for the Chinese supplier keyword when the LLM gives none.",
+    "viral_category_terms": {
+      "earbud": "蓝牙耳机",
+      "headphone": "头戴式蓝牙耳机",
+      "wireless charger": "三合一无线充",
+      "magsafe": "磁吸无线充",
+      "air duster": "电动除尘枪",
+      "dust blower": "电动除尘枪",
+      "laser": "便携激光雕刻机",
+      "stirring mug": "自动搅拌杯",
+      "blender": "便携榨汁杯",
+      "car mount": "车载磁吸支架",
+      "lint remover": "毛球修剪器",
+      "espresso": "便携咖啡机",
+      "thermal printer": "迷你热敏打印机",
+      "camera": "迷你高清相机"
+    }
   }
 }

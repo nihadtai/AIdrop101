@@ -201,9 +201,13 @@ def jaccard(a: set, b: set) -> float:
 
 
 def contains_any(text: str, terms: List[str]) -> Optional[str]:
-    """Return the first blacklist term found in ``text`` (word-boundary, case-insensitive)."""
-    low = (text or "").lower()
+    """Return the first blacklist term found in ``text`` (word-boundary, case-insensitive).
+
+    A typographic apostrophe matches a plain one, so "burt's bees" also finds "Burt’s Bees".
+    """
+    low = (text or "").lower().replace("’", "'")
     for t in terms:
-        if re.search(rf"(?<![a-z]){re.escape(t.lower())}(?![a-z])", low):
+        term = t.lower().replace("’", "'")
+        if re.search(rf"(?<![a-z]){re.escape(term)}(?![a-z])", low):
             return t
     return None

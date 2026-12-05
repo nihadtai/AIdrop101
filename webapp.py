@@ -172,6 +172,7 @@ class ApproveRequest(BaseModel):
     store_config: Optional[Dict[str, Any]] = None
     selected_catalog_id: Optional[str] = None
     feedback: Optional[str] = None
+    brand_term: Optional[str] = None  # "brand_N": the brand to block, as edited on the approval screen
     thread_id: str = "web_run_1"
 
 
@@ -1230,12 +1231,13 @@ async def approve_pipeline(req: ApproveRequest):
         req.decision.startswith("approved")
         or req.decision.startswith("research")
         or req.decision.startswith("search_1688")
+        or (req.decision.startswith("brand") and pending.get("step") == "product_approval")
         or req.decision in ("rejected", "add_another_product")
     )
     if not valid_decision:
         raise HTTPException(
             status_code=400,
-            detail="Qərar 'approved', 'research', 'search_1688', 'add_another_product' və ya 'rejected' olmalıdır.",
+            detail="Qərar 'approved', 'research', 'search_1688', 'brand' (yalnız məhsul təsdiqində), 'add_another_product' və ya 'rejected' olmalıdır.",
         )
 
     if req.decision.startswith("approved") and pending.get("step") == "store_config_approval":
@@ -1261,6 +1263,8 @@ async def approve_pipeline(req: ApproveRequest):
 
     if req.decision == "add_another_product":
         approval_decision = {"decision": "add_another_product"}
+    elif req.decision.startswith("brand"):
+        approval_decision = {"decision": req.decision, "brand_term": (req.brand_term or "").strip()}
     elif req.decision.startswith("approved") or req.decision.startswith("research") or req.decision.startswith("search_1688"):
         decision_dict: Dict[str, Any] = {"decision": req.decision}
         if req.manual_link:

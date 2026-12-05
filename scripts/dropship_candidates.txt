@@ -1,0 +1,64 @@
+# Dropshipping store candidates for shopify.dropship_stores (checked 2026-12-05).
+# Re-check:  python scripts/validate_shopify_stores.py --file scripts/dropship_candidates.txt
+# Sources: dodropshipping.com store-example pages (AliExpress/DSers/CJ evidence per store),
+# trueprofit.io and dropship.io roundups. Nothing here is in the config until it is approved.
+#
+# domain                  category     # validation result and what the catalogue shows
+
+# passed, generic sourced products
+ilovemy.pet               pet          # ok: dog/cat plush and gifts, Chinese supplier vendors, DSers in privacy policy
+meowgicians.com           pet          # ok: cat beds/toys, DSers, products found on AliExpress
+thekawaiishoppu.com       kids         # ok: kawaii gifts, stickers, home items; Oberlo then DSers
+vogueen.com               electronics  # ok: phone cases only (narrow); sold as a dropshipping site on Flippa
+mrslm.com                 general      # ok: mixed catalogue (belts, chargers, decor), AliExpress matches
+shadowmeow.com            fashion      # ok: jewellery and accessories, Spocket matches; part print-on-demand
+
+# passed, with a caveat
+babybubblestore.com       kids         # ok, but most titles carry a ™ name ("Cappy™"), which the ®/™ gate blocks
+geupday.top               automotive   # ok, but mostly phone accessories with ™ names, few car items
+uk.morethanabackpack.com  fashion      # ok, but a UK store: prices are in GBP, the radar reads them as USD
+toolant.com               home         # ok, but "toolant" is also an Amazon tool brand: may sell its own products
+meowingtons.com           pet          # ok, but now largely print-on-demand (Printify) and own designs
+
+# failed or unsuitable
+miraclesofa.com           home         # one branded product line (MiracleSofa™)
+beste-store.net           outdoor      # titles in Spanish/Dutch, do not match English radar titles
+gizmoxpress.com           electronics  # passes, but sells ashtrays and decor, not electronics
+casefully.co              electronics  # luxury look-alike names ("LV Heritage"): trademark risk
+notebooktherapy.com       kids         # own brand now (Tsuki)
+subtleasiantreats.com     kids         # licensed vendors (Pokémon, Miffy)
+sweetwaterdecor.com       home         # best-selling order answers 404
+barkandbeyondsupply.com   pet          # median price $14.99, 46% in the $15-60 range
+clipmypaws.com            pet          # 16 products
+freshjuiceblender.com     kitchen      # 13 products, median $9.99
+sageandsill.com           home         # median $74.99
+nextdealshop.com          home         # median $14.99
+coreprodigy.com           fitness      # 16 products, own brand
+beactivewear.com.au       fitness      # median $79
+warmlydecor.com           home         # median $130.95
+novus-decor.com           home         # median $129
+eikenshop.com             fashion      # median $113.90
+old-money.com             fashion      # median $62.99, short titles
+formydoggy.com            pet          # titles carry the store name
+titanpowerplus.com        electronics  # own "Titan" product names
+coddies.co.uk             fashion      # own "Coddies" product names
+plushyz.com               fashion      # own "Plushyz" product names
+peakyhat.com              fashion      # median $55, short titles
+pillowslides.com          fashion      # short titles
+epiclootshop.com          fashion      # short titles
+ergofinity.com            general      # median $65.99
+abbycart.com              general      # median $67.40
+inspireuplift.com         general      # no public products.json
+wavebeampro.com           electronics  # no public products.json
+howdoibuythis.com         general      # no public products.json
+retailsec.com             automotive   # no public products.json
+hotseasonplace.com        general      # no public products.json
+kainero.com               general      # products.json is not JSON
+shopwithpalo.com          general      # no public products.json
+maxpushboard.com          fitness      # no public products.json
+homeplistic.com           home         # no public products.json
+artterrarium.com          home         # no public products.json
+pawsitivevibes.com        pet          # no public products.json
+mavasports.com            fitness      # no public products.json
+vivydlights.com           home         # domain does not resolve
+culturedwest.com          home         # connection timed out

@@ -1940,6 +1940,10 @@
                                             <button onclick="submitApproval('approved_${idx}')" class="btn btn-success" style="width: 100%; padding: 12px; font-size: 14px; font-weight: 700; border-radius: 10px; cursor: pointer;">
                                                 ✅ Bu Məhsulu Seç
                                             </button>
+                                            <div style="display: flex; gap: 6px; margin-top: 8px;">
+                                                <input id="brandTerm_${idx}" type="text" maxlength="60" value="${escapeHTML(p.brand_guess || '')}" placeholder="Brend adı (məs. HydroJug)" title="Bu söz olan məhsullar bir daha təklif olunmayacaq" style="flex: 1; min-width: 0; background: #1c1c38; color: #fff; border: 1px solid #3d3d72; border-radius: 8px; padding: 8px 10px; font-size: 12px;">
+                                                <button onclick="submitBrand(${idx})" class="btn" title="Məhsulu çıxarır və bu brendi gələcək axtarışlarda bloklayır" style="padding: 8px 10px; font-size: 12px; font-weight: 700; border-radius: 8px; cursor: pointer; background: rgba(239, 71, 111, 0.15); color: #ef476f; border: 1px solid #ef476f; white-space: nowrap;">🏷️ Brenddir</button>
+                                            </div>
                                         </div>
                                     `;
                                     grid.appendChild(card);
@@ -3672,7 +3676,20 @@
             }
         }
 
-        async function submitApproval(decision, explicitStoreConfig = null, selectedCatalogId = null) {
+        // "Brenddir": the term (the brand guess, editable) is blocked for every later product search
+        function submitBrand(idx) {
+            const input = document.getElementById(`brandTerm_${idx}`);
+            const term = input ? input.value.trim() : '';
+            if (term.length < 3) {
+                addLog('Brend adını yazın (ən azı 3 hərf).', 'error');
+                if (input) input.focus();
+                return;
+            }
+            if (!confirm(`"${term}" brend kimi bloklansın? Bu söz olan məhsullar bir daha təklif olunmayacaq.`)) return;
+            submitApproval(`brand_${idx}`, null, null, { brand_term: term });
+        }
+
+        async function submitApproval(decision, explicitStoreConfig = null, selectedCatalogId = null, extraFields = null) {
             try {
                 let reqBody = { decision: decision };
 
@@ -3681,6 +3698,9 @@
                 }
                 if (selectedCatalogId) {
                     reqBody.selected_catalog_id = selectedCatalogId;
+                }
+                if (extraFields) {
+                    Object.assign(reqBody, extraFields);
                 }
 
                 // If it's the supplier approval step, capture primary manual link, Backup #2 failover link, and auto-failover toggle

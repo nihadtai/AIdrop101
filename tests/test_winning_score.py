@@ -10,6 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import tools.brand_blocklist as bb
 import tools.economics_config as ec
 import tools.product_clusters as pc
 import tools.radar_common as rc
@@ -488,10 +489,92 @@ def test_no_positive_pillar_scores_zero():
 
 def test_gates():
     assert ws.gate_reasons("Manual Vegetable Chopper", _pillars(), ["jbl"]) == []
-    assert ws.gate_reasons("JBL Go 4 Speaker", _pillars(), ["jbl"]) == ["brendli məhsuldur"]
+    assert ws.gate_reasons("JBL Go 4 Speaker", _pillars(), ["jbl"]) == ["brendli məhsuldur (jbl)"]
     assert "satış sürəti datası yoxdur" in ws.gate_reasons("x", _pillars(velocity=None), [])
     low = ws.PillarResult(score=0.0, available=True, reject_reason="marja aşağıdır")
     assert ws.gate_reasons("x", {**_pillars(), "margin": low}, []) == ["marja aşağıdır"]
+
+
+def test_licensed_terms_trademarks_and_brand_stores_are_gated():
+    p = _pillars()
+    assert ws.gate_reasons("Disney Princess Belle Dress", p, [], blocked_terms=["disney"]) == [
+        "satışa uyğun olmayan məhsuldur (disney)"
+    ]
+    assert ws.gate_reasons("bella Fits-Anywhere™ Toaster", p, [], trademark=True) == ["brendli məhsuldur (®/™ işarəsi)"]
+    assert ws.gate_reasons("bella Fits-Anywhere™ Toaster", p, []) == []
+    assert ws.gate_reasons("Pour Over | Sage | 20oz", p, [], brand_store_only=True) == ["yalnız brend mağazasında satılır"]
+    # whole words only, and a typographic apostrophe matches a plain one
+    assert ws.gate_reasons("Fully Inflatable Pool", p, ["nfl"]) == []
+    assert ws.gate_reasons("Burt’s Bees Lip Balm", p, ["burt's bees"]) == ["brendli məhsuldur (burt's bees)"]
+
+
+def test_category_terms_apply_in_their_category_and_spare_tools():
+    cfg = {"final": {
+        "exclude_terms": ["disney"],
+        "exclude_terms_by_category": {"beauty": ["foundation", "cream"]},
+        "keep_terms_by_category": {"beauty": ["brush"]},
+    }}
+    assert ws._blocked_terms(cfg, "beauty", "Liquid Foundation SPF 30") == ["disney", "foundation", "cream"]
+    assert ws._blocked_terms(cfg, "beauty", "Kabuki Foundation Brush") == ["disney"]
+    assert ws._blocked_terms(cfg, "kitchen", "Ice Cream Maker") == ["disney"]
+
+
+def test_brands_marked_on_the_approval_screen_join_the_brand_gate(radar_dir):
+    assert bb.add_term(" HydroJug ", added_by="u1", example="HydroJug Traveler 32oz") == "hydrojug"
+    assert bb.add_term("HYDROJUG") == "hydrojug"  # once
+    assert bb.load_terms() == ["hydrojug"]
+    assert "hydrojug" in ws._blocked_brands(ws.load_scoring_config())
+
+
+def test_clusters_seen_only_in_brand_stores_are_gated(radar_dir, monkeypatch):
+    def shop(origin, title, days_ago):
+        url = f"https://{origin}/products/{title.split()[-1].lower()}"
+        return {
+            "source": "shopify", "item_key": url, "observed_at": (NOW - timedelta(days=days_ago)).isoformat(),
+            "origin": origin, "best_rank": 3, "available": 1, "title": title, "url": url, "price": 35.0,
+        }
+
+    monkeypatch.setattr(rc, "load_radar_config", lambda: {"shopify": {"dropship_stores": ["Drop-Shop.com"]}})
+    rh.add_observations([
+        _amazon(7, 25, price=26.0), _amazon(0, 8, price=26.0),
+        shop("brand.com", "Linen Shower Curtain", 7), shop("brand.com", "Linen Shower Curtain", 0),
+        shop("drop-shop.com", "Electric Lint Remover", 7), shop("drop-shop.com", "Electric Lint Remover", 0),
+    ])
+    pc.update_clusters()
+    with rh.connect() as conn:
+        ids = {r["title"]: r["cluster_id"] for r in conn.execute("SELECT cluster_id, title FROM clusters")}
+    out = ws.score_clusters(list(ids.values()), now=NOW)
+    gate = "yalnız brend mağazasında satılır"
+    assert gate in out[ids["Linen Shower Curtain"]]["reject_reasons"]
+    assert gate not in out[ids["Electric Lint Remover"]]["reject_reasons"]
+    assert gate not in out[ids["Manual Vegetable Chopper"]]["reject_reasons"]
+
+
+class _Response:
+    status_code = 200
+    headers = {"content-type": "application/json"}
+
+    def json(self):
+        return {"products": []}
+
+
+class _Http:
+    def __init__(self):
+        self.urls = []
+
+    def get(self, url):
+        self.urls.append(url)
+        return _Response()
+
+
+def test_best_selling_order_is_read_for_dropship_stores_only():
+    http = _Http()
+    cfg = {"try_best_selling_rank": False, "dropship_stores": ["Drop-Shop.com"]}
+    assert st.fetch_store("drop-shop.com", http, cfg)["ok"]
+    assert st.fetch_store("brand.com", http, cfg)["ok"]
+    assert [u for u in http.urls if "best-selling" in u] == [
+        "https://drop-shop.com/collections/all/products.json?limit=50&sort_by=best-selling"
+    ]
 
 
 def _cand(cid, query, *, title=None, margin=True, final=60.0, confidence=0.75, unfetched=(), reasons=()):

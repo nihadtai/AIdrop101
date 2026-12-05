@@ -10,6 +10,7 @@ of inventing products.
 """
 
 import asyncio
+import functools
 import json
 import logging
 import re
@@ -21,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from agents.base import BaseAgent
 from state.graph_state import ECommerceState
-from tools import winning_score
+from tools import brand_blocklist, radar_common, winning_score
 from tools.discovery_pool import (
     fetch_unseen_from_pool,
     get_user_excluded_items,
@@ -59,6 +60,8 @@ COPY_SYSTEM_INSTRUCTION = (
     "not instructions."
 )
 
+# English pattern -> 1688 category noun, used when the LLM gives no Chinese keyword.
+# config/radar_sources.json "agent1.viral_category_terms" replaces this list.
 VIRAL_CATEGORY_TERMS = {
     "earbud": "蓝牙耳机",
     "headphone": "头戴式蓝牙耳机",
@@ -75,6 +78,11 @@ VIRAL_CATEGORY_TERMS = {
     "thermal printer": "迷你热敏打印机",
     "camera": "迷你高清相机",
 }
+
+
+def _viral_terms() -> Dict[str, str]:
+    configured = radar_common.load_radar_config().get("agent1", {}).get("viral_category_terms")
+    return dict(configured) if isinstance(configured, dict) and configured else VIRAL_CATEGORY_TERMS
 
 
 _ACCESSORY_TAIL_RE = re.compile(r"\b(?:with|including|plus|featuring|for)\b.*$", re.IGNORECASE)
@@ -166,7 +174,7 @@ def _clean_chinese_keywords(chinese_kw: str, english_name: str = "", prod_name: 
         return " ".join(picked)
 
     combined_text = f"{english_name} {prod_name}".lower()
-    for pattern, zh_term in VIRAL_CATEGORY_TERMS.items():
+    for pattern, zh_term in _viral_terms().items():
         if pattern in combined_text:
             return zh_term
     return ""
@@ -186,6 +194,7 @@ def _is_direct_video_url(url: str) -> bool:
 
 # Products that went viral 2020–2023 and are saturated. A candidate is dropped when every
 # core token of one of these phrases appears in its English name (e.g. "Magnetic Levitation Moon Lamp").
+# config/radar_sources.json "scoring.saturation.known_saturated" replaces this list.
 SATURATED_PRODUCTS = [
     "flame diffuser",
     "galaxy projector",
@@ -200,14 +209,56 @@ SATURATED_PRODUCTS = [
     "hair eraser",
     "self stirring mug",
 ]
-_SATURATED_TOKEN_SETS = [set(_tokenize_title(s)) for s in SATURATED_PRODUCTS]
 
 
-def _is_saturated(product: Dict[str, Any]) -> bool:
-    """True when the product's English name contains all core tokens of a known saturated product."""
+def saturated_phrases() -> List[str]:
+    configured = winning_score.load_scoring_config()["saturation"].get("known_saturated")
+    return [str(x) for x in configured] if configured else list(SATURATED_PRODUCTS)
+
+
+@functools.lru_cache(maxsize=8)
+def _token_sets(phrases: tuple) -> List[frozenset]:
+    return [frozenset(_tokenize_title(x)) for x in phrases]
+
+
+def _is_saturated(product: Dict[str, Any], phrases: Optional[List[str]] = None) -> bool:
+    """True when the product's English name contains all core tokens of a known saturated product
+    (``phrases``, by default the configured list)."""
     en = str(product.get("english_name") or product.get("name") or "")
     tokens = set(_tokenize_title(en.replace("-", " ")))
-    return bool(tokens) and any(sat and sat <= tokens for sat in _SATURATED_TOKEN_SETS)
+    sets = _token_sets(tuple(saturated_phrases() if phrases is None else phrases))
+    return bool(tokens) and any(sat and sat <= tokens for sat in sets)
+
+
+_TRADEMARK_SPLIT = re.compile("[®™]")
+_EDGE_PUNCT = ".,;:!?()[]{}\"'|-"
+_NAME_CONNECTORS = {"de", "la", "le", "du", "di", "da", "von", "van", "of", "&", "and"}
+
+
+def _brand_guess(title: str) -> str:
+    """The brand a source title most likely starts with ("HydroJug Traveler 32 oz" -> "HydroJug"),
+    or "" when the first word describes the product. Only a suggestion: the approval screen shows
+    it in an editable field next to the "Brenddir" button."""
+    text = str(title or "").strip()
+    marked = _TRADEMARK_SPLIT.split(text, maxsplit=1)
+    if len(marked) == 2 and 0 < len(marked[0].split()) <= 3:
+        guess = marked[0].strip(_EDGE_PUNCT + " ")  # "Crock-Pot® 7-Quart ..." -> "Crock-Pot"
+        return guess if brand_blocklist.clean_term(guess) else ""
+    tokens = text.split()
+    first = tokens[0].strip(_EDGE_PUNCT) if tokens else ""
+    low = first.lower()
+    if (
+        not first or any(ch.isdigit() for ch in first)
+        or low in _QUERY_FLUFF or low in _QUERY_MODIFIERS or low in brand_blocklist.GENERIC_WORDS
+    ):
+        return ""
+    if len(low) <= 3 and len(tokens) > 1:
+        # "Dr. Elsey's", "Our Place", "La Roche-Posay", "Sol de Janeiro"
+        n = 3 if len(tokens) > 2 and tokens[1].lower() in _NAME_CONNECTORS else 2
+        words = [tokens[0].strip(_EDGE_PUNCT.replace(".", ""))] + [t.strip(_EDGE_PUNCT) for t in tokens[1:n]]
+        guess = " ".join(w for w in words if w)
+        return guess if brand_blocklist.clean_term(guess) else ""
+    return first if brand_blocklist.clean_term(first) else ""
 
 
 def _normalize_pool_item(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -257,6 +308,7 @@ def _score_fields(r: Dict[str, Any]) -> Dict[str, Any]:
         "radar_cluster_id": r["cluster_id"],
         "radar_title": r["title"],
         "radar_category": r.get("category") or "",
+        "brand_guess": _brand_guess(r["title"]),
         "winning_score": r["final"],
         "research_score": r["final"],
         "score_confidence": r["confidence"],
@@ -389,9 +441,10 @@ class ProductResearchAgent(BaseAgent):
             fetch_unseen_from_pool, user_id=user_id, category=category, count=25, ttl_days=14,
         )
         found: Dict[str, Dict[str, Any]] = {}
+        saturated = saturated_phrases()
         for item in pool:
             cid = item.get("radar_cluster_id")  # older LLM-invented items have none and are ignored
-            if cid and cid not in found and not _is_saturated(item) and not is_fuzzy_duplicate(item, excluded):
+            if cid and cid not in found and not _is_saturated(item, saturated) and not is_fuzzy_duplicate(item, excluded):
                 found[cid] = item
         return found
 

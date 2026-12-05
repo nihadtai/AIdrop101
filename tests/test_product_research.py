@@ -77,6 +77,33 @@ def test_saturated_filter():
     assert not pr._is_saturated({"english_name": "Face Mask Sheet"})
 
 
+def test_saturated_and_viral_lists_come_from_config(monkeypatch):
+    cfg = {
+        "scoring": {"saturation": {"known_saturated": ["ice roller"]}},
+        "agent1": {"viral_category_terms": {"ice roller": "冰敷滚轮"}},
+    }
+    monkeypatch.setattr(pr.radar_common, "load_radar_config", lambda: cfg)
+    assert pr._is_saturated({"english_name": "Facial Ice Roller"})
+    assert not pr._is_saturated({"english_name": "Magnetic Levitation Moon Lamp"})
+    assert pr._clean_chinese_keywords("", english_name="Facial Ice Roller") == "冰敷滚轮"
+
+
+@pytest.mark.parametrize("title, guess", [
+    ("HydroJug Traveler - 32 oz Water Bottle", "HydroJug"),
+    ("Crock-Pot® 7-Quart Slow Cooker", "Crock-Pot"),
+    ("Dr. Elsey's Ultra Cat Litter", "Dr. Elsey's"),
+    ("Sol de Janeiro Bum Bum Cream", "Sol de Janeiro"),
+    ("LEVOIT Air Purifier for Home", "LEVOIT"),
+    ("Portable Blender for Shakes", ""),
+    ("2 Pack Silicone Lids", ""),
+    ("Titanium Cutting Board", ""),
+    ("Car Vacuum Cleaner Cordless", ""),
+    ("", ""),
+])
+def test_brand_guess(title, guess):
+    assert pr._brand_guess(title) == guess
+
+
 # ── full run() with fake radar results, fake Gemini and an isolated pool DB ──
 
 def _result(cid, title, query, score=60.0, multiple=4.0, reasons=(), confidence=0.75):

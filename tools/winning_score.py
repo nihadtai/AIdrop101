@@ -27,6 +27,7 @@ import argparse
 import json
 import logging
 import math
+import re
 import statistics
 import sys
 from collections import Counter
@@ -36,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from tools import radar_common, radar_history, scoring_data, source_1688
+from tools import brand_blocklist, radar_common, radar_history, scoring_data, source_1688
 from tools.product_clusters import CatalogIndex
 from tools.unit_economics import net_profit_at
 
@@ -121,14 +122,23 @@ DEFAULTS: Dict[str, Any] = {
         "old_age_days": 180,
         "old_age_trend_below": 40,
         "old_age_points": 20,
+        # products that went viral years ago; None = the list in agents.product_research
+        "known_saturated": None,
     },
     "ads": {"enabled": False, "weight": 0.0},
     "final": {
         "weights": {"velocity": 0.40, "trend": 0.25, "margin": 0.35},  # "ads" weight lives in the ads block
         "saturation_weight": 0.5,
         "stale_confidence_factor": 0.5,  # a stale pillar counts only this much towards confidence
-        # cheap branded goods that cannot be dropshipped; added to amazon.exclude_brands
+        # cheap branded goods that cannot be dropshipped; added to amazon.exclude_brands and to
+        # the terms marked with "Brenddir" (data/radar/brand_blocklist.json)
         "exclude_brands": [],
+        # licensed or otherwise unsellable products, in every category / only in one category,
+        # where a title with a keep term stays (a foundation brush is a tool, not a cosmetic)
+        "exclude_terms": [],
+        "exclude_terms_by_category": {},
+        "keep_terms_by_category": {},
+        "block_trademark_symbols": False,  # a ® or ™ in the title marks a brand
         # quality bar for an offered product, checked after its data is complete
         "min_score": 30,
         "min_confidence": 0.65,
@@ -685,7 +695,12 @@ def evaluate_clusters(
     users = scoring_data.count_users_shown([c["title"] for c in clusters])
     margin_cfg, cfg_1688 = cfg["margin"], cfg["source_1688"]
 
-    from agents.product_research import _is_saturated  # lazy: agents import the LLM client
+    from agents.product_research import SATURATED_PRODUCTS, _is_saturated  # lazy: agents import the LLM client
+
+    saturated = list(cfg["saturation"].get("known_saturated") or SATURATED_PRODUCTS)
+    # Shopify stores that sell sourced products; every other tracked store is a brand's own shop
+    shopify_cfg = radar_common.load_radar_config().get("shopify", {})
+    dropship = {str(s).lower().strip() for s in shopify_cfg.get("dropship_stores") or []}
 
     # 1. margin: retail price, then CJ, then 1688 where CJ has no supplier
     costs: Dict[str, Dict[str, Any]] = {}
@@ -741,6 +756,10 @@ def evaluate_clusters(
         first_seen = min((t for r in obs if (t := radar_common.parse_iso(r["observed_at"]))), default=None)
         listed = [x["listed"] for x in scoring_data.strict_candidates(d["quote"])]
         own_stores = {r.get("origin") for r in obs if r["source"] == "shopify"}
+        shop_domains = {str(s).lower() for s in own_stores if s}
+        brand_store_only = (
+            bool(shop_domains) and not (shop_domains & dropship) and not any(r["source"] == "amazon" for r in obs)
+        )
         saturation = saturation_pillar(
             store_count=len(own_stores | set(catalog_stores.stores_selling(c["title"]))),
             amazon_reviews=max(reviews) if reviews else None,
@@ -748,7 +767,7 @@ def evaluate_clusters(
             age_days=(now - first_seen).total_seconds() / 86400 if first_seen else None,
             trend_score=trend.score,
             internal_users=users.get(c["title"]),
-            known_saturated=_is_saturated({"english_name": c["title"]}),
+            known_saturated=_is_saturated({"english_name": c["title"]}, saturated),
             cfg=cfg["saturation"],
         )
 
@@ -770,6 +789,7 @@ def evaluate_clusters(
             "image": image_rows[-1]["image"] if image_rows else "",
             "url": url_rows[-1]["url"] if url_rows else "",
             "unfetched": unfetched,
+            "brand_store_only": brand_store_only,
             "pillars": {
                 "velocity": velocity_pillar(obs, scans, recent[cid], cfg["velocity"], now),
                 "ads": ads_pillar(),
@@ -810,11 +830,30 @@ def final_score(pillars: Dict[str, PillarResult], cfg: Dict[str, Any]) -> Dict[s
     }
 
 
-def gate_reasons(title: str, pillars: Dict[str, PillarResult], blocked_brands: List[str]) -> List[str]:
+_TRADEMARK = re.compile("[®™]")  # ® and ™
+
+
+def gate_reasons(
+    title: str,
+    pillars: Dict[str, PillarResult],
+    blocked_brands: List[str],
+    *,
+    blocked_terms: Optional[List[str]] = None,
+    trademark: bool = False,
+    brand_store_only: bool = False,
+) -> List[str]:
     """Why a candidate must not be offered; empty when it passes."""
     reasons: List[str] = []
-    if radar_common.contains_any(title, blocked_brands):
-        reasons.append("brendli məhsuldur")
+    brand = radar_common.contains_any(title, blocked_brands)
+    if brand:
+        reasons.append(f"brendli məhsuldur ({brand})")
+    term = radar_common.contains_any(title, blocked_terms or [])
+    if term:
+        reasons.append(f"satışa uyğun olmayan məhsuldur ({term})")
+    if trademark and _TRADEMARK.search(title or ""):
+        reasons.append("brendli məhsuldur (®/™ işarəsi)")
+    if brand_store_only:
+        reasons.append("yalnız brend mağazasında satılır")
     if not pillars["velocity"].available:
         reasons.append("satış sürəti datası yoxdur")
     reasons += [p.reject_reason for p in (pillars["margin"], pillars["saturation"]) if p.reject_reason]
@@ -850,7 +889,20 @@ def quality_reasons(r: Dict[str, Any], cfg: Dict[str, Any]) -> List[str]:
 
 def _blocked_brands(cfg: Dict[str, Any]) -> List[str]:
     amazon = radar_common.load_radar_config().get("amazon", {})
-    return list(amazon.get("exclude_brands", [])) + list(cfg["final"]["exclude_brands"])
+    return (
+        list(amazon.get("exclude_brands", [])) + list(cfg["final"]["exclude_brands"])
+        + brand_blocklist.load_terms()
+    )
+
+
+def _blocked_terms(cfg: Dict[str, Any], category: str, title: str) -> List[str]:
+    final = cfg["final"]
+    terms = list(final.get("exclude_terms") or [])
+    in_category = (final.get("exclude_terms_by_category") or {}).get(category or "") or []
+    keep = (final.get("keep_terms_by_category") or {}).get(category or "") or []
+    if in_category and not radar_common.contains_any(title, keep):
+        terms += in_category
+    return terms
 
 
 def score_clusters(
@@ -866,9 +918,14 @@ def score_clusters(
     results = evaluate_clusters(
         cluster_ids, fetch_trends=enrich, fetch_cj=enrich, fetch_freight=enrich, fetch_1688=enrich, now=now
     )
+    trademark = bool(cfg["final"].get("block_trademark_symbols"))
     for r in results.values():
         r.update(final_score(r["pillars"], cfg))
-        r["reject_reasons"] = gate_reasons(r["title"], r["pillars"], brands)
+        r["reject_reasons"] = gate_reasons(
+            r["title"], r["pillars"], brands,
+            blocked_terms=_blocked_terms(cfg, r["category"], r["title"]), trademark=trademark,
+            brand_store_only=bool(r.get("brand_store_only")),
+        )
         r["quality_reasons"] = quality_reasons(r, cfg)
     return results
 
