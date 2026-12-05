@@ -1,0 +1,23 @@
+# Trend Radar worker: one category per hour (tools/radar_worker.py). Install: see deploy/README_VPS.md
+[Unit]
+Description=E-commerce agent Trend Radar worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ecommerce
+Group=ecommerce
+WorkingDirectory=/opt/ecommerce-agent
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=UTC
+ExecStart=/opt/ecommerce-agent/.venv/bin/python -m tools.radar_worker --loop --interval 3600
+Restart=always
+RestartSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

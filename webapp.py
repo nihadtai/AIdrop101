@@ -1571,31 +1571,45 @@ async def trigger_radar_scan(req: Optional[RadarScanRequest] = None):
 
     results = {}
     try:
-        if source in ("all", "cross", "unified"):
-            from tools.cross_radar import run_cross_radar_scan_async
-            _add_log("🚀 Shopify və Amazon radarları paralel (asinxron) işə salınır...", "info")
-            u_rep = await run_cross_radar_scan_async(top_n=top_n)
-            results["unified"] = u_rep
-            results["cross_matches"] = u_rep.get("cross_matches", [])
-            _add_log(
-                f"✅ Asinxron radar tamamlandı: {len(u_rep.get('cross_matches', []))} dual-market qalib məhsul, "
-                f"{len(u_rep.get('signals', []))} top siqnal aşkar edildi ({u_rep.get('elapsed_seconds', 0)} san)",
-                "success",
-            )
-        elif source == "shopify":
-            from tools.shopify_tracker import run_scan as run_shopify_scan
-            _add_log("🛍️ Shopify rəqib mağazaları skan edilir...", "info")
-            s_rep = await asyncio.to_thread(run_shopify_scan, top_n=top_n)
-            results["shopify"] = s_rep
-            _add_log(f"✅ Shopify skanı tamamlandı: {len(s_rep.get('signals', []))} siqnal tapıldı", "success")
-        elif source == "amazon":
-            from tools.amazon_tracker import run_scan as run_amazon_scan
-            _add_log("📦 Amazon Movers & Hot New Releases skan edilir...", "info")
-            a_rep = await asyncio.to_thread(run_amazon_scan, top_n=top_n)
-            results["amazon"] = a_rep
-            _add_log(f"✅ Amazon skanı tamamlandı: {len(a_rep.get('signals', []))} siqnal tapıldı", "success")
+        from tools.radar_worker import cycle_lock
+
+        with cycle_lock() as locked:
+            if not locked:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Radar skanı artıq gedir (fon dövrü və ya radar servisi). Bir neçə dəqiqədən sonra yenidən cəhd edin.",
+                )
+            if source in ("all", "cross", "unified"):
+                from tools.cross_radar import run_cross_radar_scan_async
+                _add_log("🚀 Shopify və Amazon radarları paralel (asinxron) işə salınır...", "info")
+                u_rep = await run_cross_radar_scan_async(top_n=top_n)
+                results["unified"] = u_rep
+                results["cross_matches"] = u_rep.get("cross_matches", [])
+                _add_log(
+                    f"✅ Asinxron radar tamamlandı: {len(u_rep.get('cross_matches', []))} dual-market qalib məhsul, "
+                    f"{len(u_rep.get('signals', []))} top siqnal aşkar edildi ({u_rep.get('elapsed_seconds', 0)} san)",
+                    "success",
+                )
+            elif source == "shopify":
+                from tools.shopify_tracker import run_scan as run_shopify_scan
+                _add_log("🛍️ Shopify rəqib mağazaları skan edilir...", "info")
+                s_rep = await asyncio.to_thread(run_shopify_scan, top_n=top_n)
+                results["shopify"] = s_rep
+                _add_log(f"✅ Shopify skanı tamamlandı: {len(s_rep.get('signals', []))} siqnal tapıldı", "success")
+            elif source == "amazon":
+                from tools.amazon_tracker import run_scan as run_amazon_scan
+                _add_log("📦 Amazon Movers & Hot New Releases skan edilir...", "info")
+                a_rep = await asyncio.to_thread(run_amazon_scan, top_n=top_n)
+                results["amazon"] = a_rep
+                _add_log(f"✅ Amazon skanı tamamlandı: {len(a_rep.get('signals', []))} siqnal tapıldı", "success")
+
+            # Agent 1 reads clusters, not reports: fold the new observations in (local, free)
+            from tools.product_clusters import update_clusters
+            results["clusters"] = await asyncio.to_thread(update_clusters)
 
         return {"success": True, "results": results}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Radar scan error: {e}", exc_info=True)
         _add_log(f"❌ Radar skanında xəta: {e}", "error")
@@ -2359,22 +2373,25 @@ async def api_test_integration(req: IntegrationTestRequest):
 
 # ══════════════════════════════ BACKGROUND DRIP-SCAN & DAILY DIGEST (1x/DAY) ══════════════════════════════
 
-RADAR_CATEGORIES = [
-    "electronics", "home", "beauty", "fashion", "kitchen",
-    "fitness", "kids", "pet", "automotive", "outdoor"
-]
-_radar_scheduler_task: Optional[asyncio.Task] = None
+_radar_scheduler_task: Optional[asyncio.Task] = None  # the categories come from tools.radar_worker
+
+
+def _radar_jobs_here() -> bool:
+    """BACKGROUND_JOBS=webapp (default): this process scans the radar every hour.
+    BACKGROUND_JOBS=worker: the separate radar service (tools.radar_worker) does, as on the VPS."""
+    return os.getenv("BACKGROUND_JOBS", "webapp").strip().lower() == "webapp"
 
 
 async def _radar_daily_scheduler_loop():
     """
     Autonomous background daemon that:
-    1) Drip-scans 1 Shopify category per hour (so all 172 stores across 10 categories
-       are scanned smoothly every day with 0 rate-limit / 429 issues), plus Amazon daily.
+    1) Runs one radar cycle per hour (tools.radar_worker.run_cycle): the category that has
+       waited longest, its Shopify stores and Amazon lists, then the clusters. Skipped when
+       BACKGROUND_JOBS=worker, where the radar service does it.
     2) Dispatches the daily digest email strictly ONCE PER DAY (at or after 09:00)
        to all active subscribers in data/radar/subscribers.json.
+    3) Runs the Phase 4 supply monitor.
     """
-    cat_idx = 0
     await asyncio.sleep(15)  # wait briefly after server boot
 
     while True:
@@ -2382,30 +2399,18 @@ async def _radar_daily_scheduler_loop():
             now = datetime.now()
             today_str = now.strftime("%Y-%m-%d")
 
-            # 1) Hourly background scan: the next category's Shopify stores AND its Amazon slug(s)
-            #    (bestsellers, new-releases, movers-and-shakers = ~3 polite requests) run in parallel,
-            #    then the Unified Top 20 report is rebuilt. Each category is refreshed ~2.4x per day.
-            #    amazon_tracker maps the dashboard category to valid Amazon slugs (home -> home-garden).
-            cat = RADAR_CATEGORIES[cat_idx % len(RADAR_CATEGORIES)]
-            cat_idx += 1
-            from tools.cross_radar import run_cross_radar_scan_async
+            # 1) Hourly radar cycle, shared with the radar service and guarded by its lock: the
+            #    queue survives restarts (data/radar/scheduler_state.json) and the clusters, the daily
+            #    prune and the daily enrichment (scoring.scheduler, off by default) follow the scan.
+            if _radar_jobs_here():
+                from tools.radar_worker import run_cycle
 
-            await run_cross_radar_scan_async(category=cat, top_n=20)
-
-            # Product clusters over the radar history (local only, no API cost)
-            from tools.product_clusters import update_clusters
-            from tools.radar_history import prune as prune_radar_history
-            await asyncio.to_thread(update_clusters)
-            await asyncio.to_thread(prune_radar_history)
-
-            # Daily paid enrichment of this category's top candidates (scoring.scheduler, off by default)
-            try:
-                from tools.winning_score import enrich_category_if_due
-                with_margin = await asyncio.to_thread(enrich_category_if_due, cat)
-                if with_margin is not None:
-                    _add_log(f"📊 Radar zənginləşdirməsi ({cat}): {with_margin} namizəddə marja var.", "info")
-            except Exception as enrich_err:
-                logger.warning(f"Radar enrichment error ({cat}): {enrich_err}")
+                cycle = await asyncio.to_thread(run_cycle)
+                if cycle.get("enriched") is not None:
+                    _add_log(
+                        f"📊 Radar zənginləşdirməsi ({cycle['category']}): {cycle['enriched']} namizəddə marja var.",
+                        "info",
+                    )
 
             # 2) Daily digest dispatch check (strictly 1x per day at/after 09:00)
             if now.hour >= 9:
@@ -2461,4 +2466,6 @@ if __name__ == "__main__":
     print("  http://localhost:8000")
     print("=" * 60 + "\n")
 
-    uvicorn.run("webapp:app", host="0.0.0.0", port=8000, reload=True)
+    # code reload only on request (UVICORN_RELOAD=1): a reload restarts the background jobs
+    reload = os.getenv("UVICORN_RELOAD", "").strip().lower() in ("1", "true", "yes")
+    uvicorn.run("webapp:app", host="0.0.0.0", port=8000, reload=reload)

@@ -1,0 +1,27 @@
+# Web panel (FastAPI). Install: see deploy/README_VPS.md
+[Unit]
+Description=E-commerce agent web panel (FastAPI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ecommerce
+Group=ecommerce
+WorkingDirectory=/opt/ecommerce-agent
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=UTC
+# the radar runs in ecommerce-radar.service; the panel keeps the digest and supply monitor
+Environment=BACKGROUND_JOBS=worker
+# behind a reverse proxy (nginx/caddy) with TLS; not exposed directly
+ExecStart=/opt/ecommerce-agent/.venv/bin/uvicorn webapp:app --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

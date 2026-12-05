@@ -44,6 +44,8 @@ data/radar/scheduler_state.json
 data/radar/brand_blocklist.json
 data/radar/worker_health.json
 data/radar/*.lock
+data/radar/*.tmp
+data/backup/
 data/cj_token.json
 data/llm_usage.jsonl
 /ecommerce.db

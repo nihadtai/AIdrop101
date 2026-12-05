@@ -67,13 +67,16 @@ DASHBOARD_TO_AMAZON_SLUGS: Dict[str, List[str]] = {
     "beauty": ["beauty"],
     "fashion": ["fashion"],
     "kitchen": ["kitchen"],
-    "fitness": ["sporting-goods"],
+    "fitness": ["sporting-goods/3407731"],  # Sports & Outdoors > Exercise & Fitness
     "kids": ["toys-and-games"],
     "pet": ["pet-supplies"],
     "automotive": ["automotive"],
     "car": ["automotive"],
-    "outdoor": ["sporting-goods"],
+    "outdoor": ["sporting-goods/706814011"],  # Sports & Outdoors > Outdoor Recreation
 }
+
+# Slugs scanned before, still found in older observations.
+LEGACY_SLUG_CATEGORIES: Dict[str, str] = {"sporting-goods": "fitness"}
 
 # Signals of categories not rescanned in a run are carried over in amazon_latest.json, but not forever.
 MERGED_SIGNAL_MAX_AGE_DAYS = 7
@@ -99,7 +102,7 @@ def amazon_category_for_slug(slug: str) -> str:
     for cat, slugs in DASHBOARD_TO_AMAZON_SLUGS.items():
         if slug in slugs and cat not in ("tech", "car"):
             return cat
-    return slug
+    return LEGACY_SLUG_CATEGORIES.get(slug, slug)
 
 DEFAULTS: Dict[str, Any] = {
     "marketplace": "https://www.amazon.com",
@@ -108,7 +111,8 @@ DEFAULTS: Dict[str, Any] = {
         "kitchen",
         "beauty",
         "pet-supplies",
-        "sporting-goods",
+        "sporting-goods/3407731",
+        "sporting-goods/706814011",
         "automotive",
     ],
     "lists": ["bestsellers", "new-releases"],

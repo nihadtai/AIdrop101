@@ -247,8 +247,11 @@ def _amazon_velocity(
         parts["mover"] = 20 * _clip(pct / 300)
         facts.append(f"Movers +{pct}%")
     elif latest.get("list_type") == "movers-and-shakers":
-        parts["mover"] = 10.0  # the actor gives no percentage; presence alone is worth half
-        facts.append("Movers & Shakers siyahısında")
+        # the actor gives no percentage: the place on the list stands in for it, from 16 points
+        # at #1 down to 4 at #50 (on average the 10 that being on the list was worth before)
+        place = min(max(int(rank or 50), 1), 50)
+        parts["mover"] = 20 * (0.8 - 0.6 * (place - 1) / 49)
+        facts.append(f"Movers & Shakers #{place}" if rank else "Movers & Shakers siyahısında")
 
     scan_days = {at.date() for at, _ in scans if timedelta(0) <= now - at <= window}
     seen_top = {r["_at"].date() for r in rows if r.get("rank") and r["rank"] <= top}

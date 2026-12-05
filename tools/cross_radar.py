@@ -214,6 +214,26 @@ def build_unified_report(
     return report
 
 
+def source_summary(shopify_report: Dict[str, Any], amazon_report: Dict[str, Any]) -> Dict[str, Any]:
+    """How each source did in one scan, for the radar worker's health file."""
+    s_stats = shopify_report.get("stats", {}) or {}
+    a_stats = amazon_report.get("stats", {}) or {}
+    return {
+        "shopify": {
+            "stores_ok": s_stats.get("stores_ok", 0),
+            "stores_total": s_stats.get("stores_total", 0),
+            "products": s_stats.get("products_scanned", 0),
+            "errors": dict(list((shopify_report.get("store_errors") or {}).items())[:5]),
+        },
+        "amazon": {
+            "pages_ok": a_stats.get("pages_ok", 0),
+            "pages_fetched": a_stats.get("pages_fetched", 0),
+            "items": a_stats.get("items_scanned", 0),
+            "errors": dict(list((amazon_report.get("page_errors") or {}).items())[:5]),
+        },
+    }
+
+
 # ──────────────────────────── ASYNC PARALLEL EXECUTION ───────────────────────
 
 async def run_cross_radar_scan_async(
@@ -239,6 +259,7 @@ async def run_cross_radar_scan_async(
 
     unified_report = build_unified_report(shopify_report, amazon_report, top_n=top_n)
     unified_report["elapsed_seconds"] = round(elapsed_s, 1)
+    unified_report["sources"] = source_summary(shopify_report, amazon_report)
     return unified_report
 
 
@@ -261,7 +282,9 @@ def run_cross_radar_scan(
             f2 = executor.submit(run_amazon_scan, categories=amazon_cats, top_n=top_n)
             s_rep = f1.result()
             a_rep = f2.result()
-            return build_unified_report(s_rep, a_rep, top_n=top_n)
+            report = build_unified_report(s_rep, a_rep, top_n=top_n)
+            report["sources"] = source_summary(s_rep, a_rep)
+            return report
     else:
         return asyncio.run(run_cross_radar_scan_async(category=category, top_n=top_n))
 

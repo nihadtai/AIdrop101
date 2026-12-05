@@ -486,7 +486,7 @@
         "haruharu", "illiyoon", "klairs", "ogee", "manucurist", "clean skin club", "byoma",
         "biodance", "sol de janeiro", "ole henriksen", "revolution", "dr. squatch", "kitsch",
         "hanes", "carhartt", "beckham hotel collection", "bonnie plants", "bugmd", "band-aid",
-        "dr. elsey", "dr elsey", "temptations", "gaiam", "dragon shield", "topps", "youtooz",
+        "dr. elsey", "dr elsey", "temptations", "gaiam", "olight", "dragon shield", "topps", "youtooz",
         "febreze", "cerakote"
       ],
       "exclude_terms": [
@@ -525,7 +525,8 @@
       "kitchen",
       "beauty",
       "pet-supplies",
-      "sporting-goods",
+      "sporting-goods/3407731",
+      "sporting-goods/706814011",
       "automotive",
       "electronics",
       "fashion",

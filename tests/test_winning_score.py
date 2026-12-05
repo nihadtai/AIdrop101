@@ -74,6 +74,16 @@ def test_new_on_a_fully_scanned_list_counts_as_rank_45():
     assert "45→" not in v.evidence[0]["value"]
 
 
+def test_movers_place_stands_in_for_a_missing_percentage():
+    def mover(rank):
+        row = _amazon(0, rank, reviews=None, list_type="movers-and-shakers", pct_change=None)
+        return ws._amazon_velocity([row], [], NOW, CFG["velocity"])["parts"]["mover"]
+
+    assert mover(1) == pytest.approx(16.0)
+    assert mover(50) == pytest.approx(4.0)
+    assert mover(1) > mover(10) > mover(50)
+
+
 def test_old_observations_are_stale_then_unavailable():
     v = ws.velocity_pillar([_amazon(10, 20), _amazon(5, 10)], {}, False, CFG["velocity"], NOW)
     assert v.available and v.stale

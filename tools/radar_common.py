@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -81,6 +82,10 @@ class PoliteSession:
             self.session.headers.update({
                 "Accept": "application/json",
             })
+        # optional proxy for the radar's own scraping only (e.g. when Amazon blocks a VPS IP)
+        proxy = os.getenv("RADAR_HTTP_PROXY", "").strip()
+        if proxy:
+            self.session.proxies.update({"http": proxy, "https": proxy})
         self.min_delay_s = min_delay_s
         self.global_delay_s = global_delay_s
         self.timeout_s = timeout_s

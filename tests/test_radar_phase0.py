@@ -23,8 +23,8 @@ import tools.trend_tools as tt
     "category, expected",
     [
         ("home", ["home-garden"]),
-        ("fitness", ["sporting-goods"]),
-        ("outdoor", ["sporting-goods"]),
+        ("fitness", ["sporting-goods/3407731"]),
+        ("outdoor", ["sporting-goods/706814011"]),
         ("kids", ["toys-and-games"]),
         ("pet", ["pet-supplies"]),
         ("Electronics", ["electronics"]),
@@ -42,6 +42,9 @@ def test_reverse_slug_map():
     assert at.amazon_category_for_slug("home-garden") == "home"
     assert at.amazon_category_for_slug("electronics") == "electronics"
     assert at.amazon_category_for_slug("unknown-slug") == "unknown-slug"
+    assert at.amazon_category_for_slug("sporting-goods/3407731") == "fitness"
+    assert at.amazon_category_for_slug("sporting-goods/706814011") == "outdoor"
+    assert at.amazon_category_for_slug("sporting-goods") == "fitness"  # observations from before the split
 
 
 def test_trend_tools_uses_same_slug_map():
