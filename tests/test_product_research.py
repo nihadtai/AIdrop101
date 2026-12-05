@@ -136,6 +136,7 @@ def _copy(index, name, english_name):
 def isolated_pool(tmp_path, monkeypatch):
     monkeypatch.setattr(dp, "POOL_DB_PATH", str(tmp_path / "pool.db"))
     monkeypatch.setattr(dp, "HISTORY_JSON_PATH", str(tmp_path / "history.json"))
+    monkeypatch.setattr(pr.radar_common, "RADAR_DATA_DIR", tmp_path)  # calibration log
     # no network: no image search, no radar database
     monkeypatch.setattr(pr, "search_product_image", lambda *a, **k: "")
     monkeypatch.setattr(pr, "_is_reachable_image", lambda url: True)
@@ -246,6 +247,16 @@ def test_run_scores_for_the_users_market(isolated_pool, monkeypatch):
     res = asyncio.run(agent.run({"user_id": "u1", "category": "kitchen", "target_country": "uk"}))
     assert seen == ["UK"]  # winning_score maps the UI code to ISO GB
     assert {p["market_country"] for p in res["products"]} == {"GB"}
+
+
+def test_shown_products_go_to_the_calibration_log(isolated_pool):
+    from tools import radar_history
+
+    products = _run(_make_agent([])[0])["products"]
+    assert all(len(p["score_decision_id"]) == 32 for p in products)
+    with radar_history.connect() as conn:
+        rows = conn.execute("SELECT cluster_id, position, final, decision FROM score_decisions ORDER BY position").fetchall()
+    assert [tuple(r) for r in rows] == [("cl_oil", 1, 80.0, "shown"), ("cl_herb", 2, 70.0, "shown"), ("cl_lid", 3, 60.0, "shown")]
 
 
 # ── approval message ─────────────────────────────────────────────────────────

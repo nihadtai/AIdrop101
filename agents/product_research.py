@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from agents.base import BaseAgent
 from state.graph_state import ECommerceState
-from tools import brand_blocklist, radar_common, winning_score
+from tools import brand_blocklist, radar_common, score_calibration, winning_score
 from tools.discovery_pool import (
     fetch_unseen_from_pool,
     get_user_excluded_items,
@@ -514,6 +514,16 @@ class ProductResearchAgent(BaseAgent):
                 await asyncio.to_thread(save_discovered_to_pool, group, cat, False)
             await asyncio.to_thread(mark_products_for_user, user_id, products, "shown", False)
             await asyncio.to_thread(sync_history_json)
+            # calibration log: each shown product with its score; the approval step adds the decision
+            try:
+                ids = await asyncio.to_thread(
+                    score_calibration.record_shown, products, user_id=user_id,
+                    thread_id=score_calibration.current_thread_id(), country=country,
+                )
+                for p, decision_id in zip(products, ids):
+                    p["score_decision_id"] = decision_id
+            except Exception as err:
+                logger.warning(f"Score decisions not recorded: {err}")
 
             if from_pool:
                 run_logs.append(f"⚡ 1-ci Agent: {from_pool} məhsul ortaq hovuzdan götürüldü (ballar yenidən yoxlanıldı).")

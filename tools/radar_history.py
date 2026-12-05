@@ -9,6 +9,8 @@ This module keeps an append-only history in ``data/radar/radar_history.db``:
 * ``catalog_index`` - every product of every tracked Shopify store (used to count how many
   stores sell something, i.e. saturation)
 * ``clusters`` / ``cluster_members`` - filled by ``tools.product_clusters``
+* ``score_decisions`` - what users did with the products Agent 1 showed (``tools.score_calibration``);
+  never pruned, it is the calibration data
 
 Item keys: Amazon = ASIN, Shopify = product URL (the only identifier old reports also carry).
 Recording never raises into a scan: a history failure must not lose the scan itself.
@@ -61,6 +63,12 @@ CREATE INDEX IF NOT EXISTS ix_members_cluster ON cluster_members (cluster_id);
 CREATE INDEX IF NOT EXISTS ix_obs_origin ON observations (origin);
 CREATE TABLE IF NOT EXISTS trend_cache (cache_key TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS cj_cache (cache_key TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS score_decisions (
+    decision_id TEXT PRIMARY KEY, shown_at TEXT NOT NULL, user_id TEXT NOT NULL, thread_id TEXT NOT NULL DEFAULT '',
+    cluster_id TEXT NOT NULL, title TEXT, category TEXT, country TEXT, final REAL, confidence REAL,
+    margin_multiple REAL, pillars TEXT, position INTEGER, decision TEXT NOT NULL DEFAULT 'shown', decided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_decisions_cluster ON score_decisions (cluster_id);
 """
 
 

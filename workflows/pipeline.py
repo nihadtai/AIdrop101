@@ -104,6 +104,16 @@ def _score_lines(product: Dict[str, Any]) -> List[str]:
     return lines
 
 
+def _record_score_decisions(shown: List[Dict[str, Any]], chosen: Dict[str, Any] | None, decision: str) -> None:
+    """Calibration log (tools/score_calibration.py): what the user did with each shown radar product."""
+    try:
+        from tools import score_calibration
+
+        score_calibration.record_decisions(score_calibration.approval_decisions(shown, chosen, decision))
+    except Exception as err:
+        logger.warning(f"Score decision not recorded: {err}")
+
+
 def _brand_decision(
     state: ECommerceState, products: List[Dict[str, Any]], decision_str: str, decision: Dict[str, Any]
 ) -> dict:
@@ -128,6 +138,7 @@ def _brand_decision(
 
     gone = [p for p in shown if p is marked or has_term(p)]
     remaining = [p for p in products if not any(p is g for g in gone)]
+    _record_score_decisions(gone, None, "brand")
     try:
         if gone:
             mark_products_for_user(user_id, gone, status="rejected")
@@ -227,6 +238,9 @@ def human_approval_product(state: ECommerceState) -> dict:
             mark_products_for_user(user_id, [selected_product], status="approved")
     except Exception as pool_err:
         logger.debug(f"Discovery pool status update note: {pool_err}")
+    _record_score_decisions(
+        products[:3], selected_product, "rejected" if is_rejected else "research" if is_research else "approved"
+    )
 
     if is_rejected:
         status_text = "rədd edildi (yeni məhsullar axtarılacaq)"

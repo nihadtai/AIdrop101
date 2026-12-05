@@ -129,4 +129,5 @@ Radar dövrü yarımçıq qalsa, problem yaranmır: növbə `data/radar/schedule
 ## Qeydlər
 
 - `web/` qovluğundakı Next.js paneli (SaaS) bu sənədə daxil deyil.
+- Balın kalibrasiya hesabatı (göstərilən məhsullar, qərarlar və sifarişlər bal qruplarına görə): `sudo -u ecommerce .venv/bin/python -m tools.score_calibration`. Cədvəl `radar_history.db`-dədir, ona görə ehtiyat nüsxəyə daxildir.
 - Lokal işləyəndə `.env`-də `BACKGROUND_JOBS` yazmayın (default `webapp`): onda radarı panel özü skan edir. Kod dəyişəndə avtomatik yenidən yükləmə lazımdırsa, `UVICORN_RELOAD=1` yazın.
