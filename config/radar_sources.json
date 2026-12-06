@@ -414,8 +414,8 @@
       "trends": 2.0,
       "meta_ads_discovery": 3.0,
       "meta_ads_check": 1.5,
-      "tiktok_shop": 2.0,
-      "tiktok_hashtag": 3.0,
+      "tiktok_shop": 4.0,
+      "tiktok_hashtag": 2.0,
       "instagram_hashtag": 1.5,
       "movers": 0.0
     },
@@ -425,7 +425,37 @@
       "max_results": 30,
       "ttl_hours": 24,
       "start_usd": 0.001,
-      "per_result_usd": 0.001
+      "per_result_usd": 0.0009
+    }
+  },
+  "tiktok": {
+    "shop": {
+      "_comment": "TikTok Shop best sellers of the last 7 days (units sold, revenue growth, launch date, page price/image) via Apify lergassy/tiktok-shop-top-products-scraper: $0.0027 a product row (BRONZE, at least 25 rows per category that answers) + $0.025 a run. One run for all categories every ttl_hours: 10 x 25 rows = about $0.70 a week, $3 a month. categories: radar category -> TikTok Shop category names (any level, e.g. 'Kitchenware', 'Dog Toys'); a name TikTok does not know returns nothing (listed in data/radar/tiktok_shop/all.json -> unmatched) or, worse, loosely matched products of a few sales ('Fitness Equipment' gave TV antennas; the level-2 name is 'Fitness', under 'Sports & Outdoor'). Check a new name in all.json -> top.",
+      "enabled": true,
+      "actor": "lergassy~tiktok-shop-top-products-scraper",
+      "country": "US",
+      "period": "last7Day",
+      "sort_by": "unitsSold",
+      "per_category": 25,
+      "min_price": 0,
+      "max_price": 60,
+      "ttl_hours": 168,
+      "retry_after_hours": 12,
+      "start_usd": 0.025,
+      "per_result_usd": 0.0027,
+      "timeout_s": 600,
+      "categories": {
+        "kitchen": ["Kitchenware"],
+        "electronics": ["Phones & Electronics"],
+        "home": ["Home Supplies"],
+        "beauty": ["Beauty & Personal Care"],
+        "fashion": ["Fashion Accessories"],
+        "fitness": ["Fitness"],
+        "kids": ["Toys & Hobbies"],
+        "pet": ["Pet Supplies"],
+        "automotive": ["Automotive & Motorcycle"],
+        "outdoor": ["Camping & Hiking"]
+      }
     }
   },
   "meta": {
@@ -516,10 +546,10 @@
       "geo": "US",
       "ttl_hours": 72,
       "start_usd": 0.00005,
-      "per_result_usd": 0.006,
+      "per_result_usd": 0.005,
       "backup_actor": "unitbytes~google-trends-scraper",
       "backup_start_usd": 0.00005,
-      "backup_per_result_usd": 0.00045
+      "backup_per_result_usd": 0.0004
     },
     "margin": {
       "amazon_to_dtc_uplift": 1.5,

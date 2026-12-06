@@ -7,7 +7,7 @@ Radar worker: one scan cycle at a time, from the webapp or as its own process
 
 A cycle scans the category that has waited longest (its Shopify stores and Amazon lists in
 parallel), runs the paid sources whose time has come (Meta Ad Library search: advertised
-products and new dropship stores), rebuilds the product clusters, prunes the history and checks
+products and new dropship stores; TikTok Shop's weekly best sellers of every category), rebuilds the product clusters, prunes the history and checks
 the discovered stores once a day, and runs the daily enrichment when ``scoring.scheduler`` allows it. The queue is kept
 in ``data/radar/scheduler_state.json``, so a restart continues where it stopped.
 
@@ -191,7 +191,13 @@ def _meta_ads(category: str) -> Dict[str, Any]:
     return meta_ads_library.discover(category)
 
 
-PAID_SOURCES = {"meta_ads": _meta_ads}
+def _tiktok_shop(category: str) -> Dict[str, Any]:
+    from tools import tiktok_shop_tracker
+
+    return tiktok_shop_tracker.run(category)  # one weekly run serves every category
+
+
+PAID_SOURCES = {"meta_ads": _meta_ads, "tiktok_shop": _tiktok_shop}
 
 
 def _refresh_stores_if_due(today: str) -> Optional[Dict[str, Any]]:

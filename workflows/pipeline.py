@@ -61,6 +61,7 @@ _RETAIL_NOTES = {
     "shopify": "satış qiyməti Shopify-dan",
     "shopify_catalog": "satış qiyməti oxşar Shopify məhsullarından",
     "amazon_estimate": "satış qiyməti Amazon qiymətindən təxmindir",
+    "tiktok_estimate": "satış qiyməti TikTok Shop qiymətindən təxmindir",
 }
 
 

@@ -55,6 +55,9 @@ DEFAULTS: Dict[str, Any] = {
         "top_rank": 30,
         "stale_hours": 72,
         "cross_platform_bonus": 10,
+        # TikTok Shop's top list is read once a week (tools/tiktok_shop_tracker.py)
+        "tiktok_stale_hours": 192,
+        "tiktok_new_days": 60,       # launched this recently: a new product taking off
     },
     "trend": {
         "enabled": True,
@@ -78,6 +81,7 @@ DEFAULTS: Dict[str, Any] = {
     },
     "margin": {
         "amazon_to_dtc_uplift": 1.5,
+        "tiktok_to_dtc_uplift": 1.5,  # TikTok Shop's average selling price -> own-store price
         "min_margin_multiple": 3.0,
         "low_net_profit_usd": 8.0,
         "low_net_factor": 0.7,
@@ -86,7 +90,7 @@ DEFAULTS: Dict[str, Any] = {
         # when Amazon shows no price: more stores, and their prices must agree
         "catalog_anchorless_min_stores": 3,
         "catalog_anchorless_max_spread": 2.5,
-        "max_amazon_price_usd": 60.0,  # above this it is not a dropshipping product
+        "max_amazon_price_usd": 60.0,  # above this (Amazon or TikTok Shop price) it is not a dropshipping product
         "ttl_hours": 24,
     },
     "source_1688": {                      # the only cost source: the Amazon/Shopify photo searched on 1688
@@ -304,6 +308,48 @@ def _shopify_velocity(
     }
 
 
+def _tiktok_velocity(items: List[List[Dict[str, Any]]], now: datetime, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Velocity of the TikTok Shop members of a cluster (``items`` = observations per product). The
+    weekly top list already measures sales (units sold in 7 days, revenue growth), so one
+    observation is a full signal; the best-selling member speaks for the cluster.
+    """
+    window = timedelta(days=float(cfg["window_days"]))
+    series = [[r for r in _with_times(rows) if now - r["_at"] <= window and r.get("sold") is not None] for rows in items]
+    series = [s for s in series if s]
+    if not series:
+        return None
+    best = max(series, key=lambda rows: rows[-1]["sold"])
+    latest = best[-1]
+    sold, pct, rank = int(latest["sold"]), latest.get("pct_change"), latest.get("rank")
+    launched = radar_common.parse_iso(latest.get("posted_at"))
+    is_new = launched is not None and (latest["_at"] - launched).days <= int(cfg["tiktok_new_days"])
+    weeks = {r["_at"].date() for rows in series for r in rows}
+    repeated = len(weeks) >= 2 and (max(weeks) - min(weeks)).days >= 5
+
+    parts = {
+        "units": 40 * _clip(math.log10(max(sold, 1) / 100) / 2),   # 100 a week -> 0, 1k -> 20, 10k -> 40
+        "growth": 25 * _clip((pct or 0) / 200),
+        "rank": 15 * _clip(1 - (int(rank) - 1) / 25) if rank else 0.0,
+        "new": 10.0 if is_new else 0.0,
+        "persistence": 10.0 if repeated else 0.0,
+    }
+    facts = [f"TikTok Shop #{rank}" if rank else "TikTok Shop", f"7 gündə {sold:,} satış"]
+    if pct is not None:
+        facts.append(f"gəlir {pct:+d}%")
+    if is_new:
+        facts.append(f"{launched.date().isoformat()} satışa çıxıb")
+    if len(series) > 1:
+        facts.append(f"{len(series)} satıcı")
+    if repeated:
+        facts.append(f"{len(weeks)} həftə siyahıda")
+    return {
+        "score": sum(parts.values()), "parts": parts, "partial": False, "latest_at": latest["_at"],
+        "stale_hours": float(cfg["tiktok_stale_hours"]),
+        "evidence": _ev("tiktok_shop", ", ".join(facts), latest.get("url") or "", latest.get("observed_at") or ""),
+    }
+
+
 def velocity_pillar(
     observations: List[Dict[str, Any]],
     scans_by_origin: Dict[str, List[tuple]],
@@ -313,10 +359,13 @@ def velocity_pillar(
 ) -> PillarResult:
     now = now or datetime.now(timezone.utc)
     amazon: Dict[tuple, List[Dict[str, Any]]] = {}
+    tiktok: Dict[str, List[Dict[str, Any]]] = {}
     shopify: Dict[str, List[Dict[str, Any]]] = {}
     for row in observations:
         if row["source"] == "amazon":
             amazon.setdefault((row["item_key"], row.get("origin") or ""), []).append(row)
+        elif row["source"] == "tiktok_shop":
+            tiktok.setdefault(row["item_key"], []).append(row)
         else:
             shopify.setdefault(row["item_key"], []).append(row)
 
@@ -325,21 +374,26 @@ def velocity_pillar(
         if (r := _amazon_velocity(rows, scans_by_origin.get(origin, []), now, cfg))
     ]
     a = max(a_results, key=lambda r: r["score"], default=None)
+    t = _tiktok_velocity(list(tiktok.values()), now, cfg)
     s = _shopify_velocity(list(shopify.values()), published_recently, now, cfg)
-    sides = [x for x in (a, s) if x]
+    sides = [x for x in (a, t, s) if x]
     if not sides:
         return PillarResult()
 
     lead = max(sides, key=lambda r: r["score"])
-    score = lead["score"] + (float(cfg["cross_platform_bonus"]) if a and s else 0.0)
-    newest = max(r["latest_at"] for r in sides)
+    cross = len(sides) >= 2
+    score = lead["score"] + (float(cfg["cross_platform_bonus"]) if cross else 0.0)
+    # stale only when no platform has a recent enough reading (TikTok is read weekly)
+    fresh = any(
+        now - r["latest_at"] <= timedelta(hours=float(r.get("stale_hours") or cfg["stale_hours"])) for r in sides
+    )
     return PillarResult(
         score=round(min(100.0, score), 1),
         available=True,
         partial=lead["partial"],
-        stale=now - newest > timedelta(hours=float(cfg["stale_hours"])),
+        stale=not fresh,
         evidence=[r["evidence"] for r in sides],
-        details={"parts": {k: round(v, 1) for k, v in lead["parts"].items()}, "cross_platform": bool(a and s)},
+        details={"parts": {k: round(v, 1) for k, v in lead["parts"].items()}, "cross_platform": cross},
     )
 
 
@@ -405,6 +459,16 @@ def trend_pillar(trend: Optional[Dict[str, Any]], keyword: str, cfg: Dict[str, A
 
 # ──────────────────────────── D. MARGIN ──────────────────────────────────────
 
+def _market_price(retail: Optional[Dict[str, Any]]) -> tuple:
+    """The marketplace price behind a retail price (Amazon first, else TikTok Shop) and its name."""
+    retail = retail or {}
+    if retail.get("amazon_price"):
+        return float(retail["amazon_price"]), "Amazon"
+    if retail.get("tiktok_price"):
+        return float(retail["tiktok_price"]), "TikTok Shop"
+    return None, ""
+
+
 def margin_pillar(
     retail: Optional[Dict[str, Any]],
     supplier: Optional[Dict[str, Any]],
@@ -421,11 +485,11 @@ def margin_pillar(
         "retail_source": (retail or {}).get("source"),
         "margin_verified": False,
     }
-    amazon_price = (retail or {}).get("amazon_price")
+    market_price, market = _market_price(retail)
     cap = float(cfg["max_amazon_price_usd"])
     too_expensive = (
-        f"Amazon qiyməti dropship aralığından yuxarıdır (${amazon_price:.2f} > ${cap:g})"
-        if amazon_price and amazon_price > cap else ""
+        f"{market} qiyməti dropship aralığından yuxarıdır (${market_price:.2f} > ${cap:g})"
+        if market_price and market_price > cap else ""
     )
     if not retail or not supplier:
         details["missing"] = "retail" if not retail else "supplier"
@@ -452,7 +516,7 @@ def margin_pillar(
     )
     return PillarResult(
         score=round(score, 1), available=True,
-        partial=retail.get("source") == "amazon_estimate",
+        partial=retail.get("source") in ("amazon_estimate", "tiktok_estimate"),
         reject_reason=too_expensive or (f"marja aşağıdır ({multiple}x < {minimum:g}x)" if multiple < minimum else ""),
         evidence=[
             _ev(retail["source"], f"satış ${price:.2f}", retail.get("url", ""), fetched_at),
@@ -574,15 +638,26 @@ def _retail_price(
 ) -> Optional[Dict[str, Any]]:
     """
     Own Shopify price, else matching catalogue products, else the Amazon price with an uplift.
-    When Amazon hid its price, the catalogue still counts if enough stores agree on one.
+    Without an Amazon price the TikTok Shop price (the week's average selling price) is the
+    anchor in its place (``tiktok_estimate``). Without either, the catalogue still counts if
+    enough stores agree on one price.
     The supplier cost is never used: a retail price derived from it would make every margin look good.
     """
     own = [r for r in _latest_value(observations, "shopify", "price").values() if r["price"] > 0]
     amazon = [r for r in _latest_value(observations, "amazon", "price").values() if r["price"] > 0]
+    tiktok = [r for r in _latest_value(observations, "tiktok_shop", "price").values() if r["price"] > 0]
     anchor = statistics.median(r["price"] for r in amazon) if amazon else None
+    tiktok_price = round(statistics.median(r["price"] for r in tiktok), 2) if tiktok else None
     if own:
         return {"price": round(statistics.median(r["price"] for r in own), 2), "source": "shopify",
-                "url": own[0].get("url") or "", "amazon_price": anchor}
+                "url": own[0].get("url") or "", "amazon_price": anchor, "tiktok_price": tiktok_price}
+    if anchor is None and tiktok_price:
+        found = catalog.retail_price(query, tiktok_price, cfg["catalog_price_band"], int(cfg["catalog_min_stores"]))
+        if found:
+            return {"price": found["price"], "source": "shopify_catalog", "url": f"https://{found['stores'][0]}",
+                    "stores": found["stores"], "amazon_price": None, "tiktok_price": tiktok_price}
+        return {"price": round(tiktok_price * float(cfg["tiktok_to_dtc_uplift"]), 2), "source": "tiktok_estimate",
+                "url": tiktok[0].get("url") or "", "amazon_price": None, "tiktok_price": tiktok_price}
     if anchor is None:
         found = catalog.retail_price(
             query, None, cfg["catalog_price_band"], int(cfg["catalog_anchorless_min_stores"]),
@@ -601,8 +676,8 @@ def _retail_price(
 
 
 def _search_image(observations: List[Dict[str, Any]]) -> str:
-    """Photo for the 1688 image search: the Amazon one, else a Shopify one."""
-    for source in ("amazon", "shopify"):
+    """Photo for the 1688 image search: Amazon, TikTok Shop, an advertised product page, then Shopify."""
+    for source in ("amazon", "tiktok_shop", "meta_ad", "shopify"):
         images = [
             r["image"] for r in _latest_value(observations, source, "image").values()
             if str(r["image"]).startswith("http")
@@ -677,7 +752,7 @@ def evaluate_clusters(
         cid, obs, query = c["cluster_id"], c["observations"], queries[c["cluster_id"]]
         retail = _retail_price(obs, query, catalog_prices, margin_cfg)
         # paid, so never for items already outside the dropshipping price range
-        too_expensive = retail is not None and (retail.get("amazon_price") or 0) > float(margin_cfg["max_amazon_price_usd"])
+        too_expensive = retail is not None and (_market_price(retail)[0] or 0) > float(margin_cfg["max_amazon_price_usd"])
         image = _search_image(obs) if retail and not too_expensive else ""
         costs[cid] = {
             "retail": retail, "supplier": None, "fetched_at": "",

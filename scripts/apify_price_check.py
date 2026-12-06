@@ -27,8 +27,19 @@ Check = Tuple[str, Optional[float], str]  # config path, configured price, event
 def _checks() -> List[Tuple[str, Optional[str], List[Check]]]:
     scoring = load_scoring_config()
     trend, s1688 = scoring["trend"], scoring["source_1688"]
-    movers = radar_common.load_radar_config().get("apify", {}).get("movers", {})
+    radar = radar_common.load_radar_config()
+    movers = radar.get("apify", {}).get("movers", {})
+    meta = (radar.get("meta") or {}).get("discovery") or {}
+    tiktok = (radar.get("tiktok") or {}).get("shop") or {}
     return [
+        ("Meta Ad Library", meta.get("actor"), [
+            ("meta.discovery.start_usd", meta.get("start_usd"), "apify-actor-start"),
+            ("meta.discovery.per_result_usd", meta.get("per_result_usd"), "apify-default-dataset-item"),
+        ]),
+        ("TikTok Shop top products", tiktok.get("actor"), [
+            ("tiktok.shop.start_usd", tiktok.get("start_usd"), "apify-actor-start"),
+            ("tiktok.shop.per_result_usd", tiktok.get("per_result_usd"), "product"),
+        ]),
         ("Google Trends", trend.get("actor"), [
             ("scoring.trend.start_usd", trend.get("start_usd"), "apify-actor-start"),
             ("scoring.trend.per_result_usd", trend.get("per_result_usd"), "apify-default-dataset-item"),

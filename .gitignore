@@ -44,6 +44,7 @@ data/radar/scheduler_state.json
 data/radar/brand_blocklist.json
 data/radar/discovered_stores.json
 data/radar/meta_ads/
+data/radar/tiktok_shop/
 data/radar/worker_health.json
 data/radar/*.lock
 data/radar/*.tmp
