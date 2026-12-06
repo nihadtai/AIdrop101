@@ -32,7 +32,15 @@ def _checks() -> List[Tuple[str, Optional[str], List[Check]]]:
     meta = (radar.get("meta") or {}).get("discovery") or {}
     check = (radar.get("meta") or {}).get("check") or {}
     tiktok = (radar.get("tiktok") or {}).get("shop") or {}
+    tiktok_tags = (radar.get("tiktok") or {}).get("hashtag") or {}
+    ig_tags = (radar.get("instagram") or {}).get("hashtag") or {}
     return [
+        ("TikTok hashtag videos", tiktok_tags.get("actor"), [
+            ("tiktok.hashtag.per_result_usd", tiktok_tags.get("per_result_usd"), "result"),
+        ]),
+        ("Instagram hashtag posts", ig_tags.get("actor"), [
+            ("instagram.hashtag.per_result_usd", ig_tags.get("per_result_usd"), "result"),
+        ]),
         ("Meta Ad Library", meta.get("actor"), [
             ("meta.discovery.start_usd", meta.get("start_usd"), "apify-actor-start"),
             ("meta.discovery.per_result_usd", meta.get("per_result_usd"), "apify-default-dataset-item"),

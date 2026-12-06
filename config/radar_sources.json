@@ -456,6 +456,48 @@
         "automotive": ["Automotive & Motorcycle"],
         "outdoor": ["Camping & Hiking"]
       }
+    },
+    "hashtag": {
+      "_comment": "Viral videos of shopping hashtags via Apify clockworks/tiktok-hashtag-scraper ($0.002 a video, BRONZE): hashtags_per_run hashtags of the list in turn, results_per_hashtag videos each, every ttl_hours; videos older than max_age_days or with fewer than min_views plays are dropped, the product is named by Gemini (social.extract). 3 x 30 = $0.18 a run, ~$1.8 a month. Probe 2026-12-06, videos of the last 14 days among the first 10: tiktokshopfinds 10 (but most with < 1k plays), founditonamazon 5, gadgets 5, kitchengadgets 4, amazonfinds 3, homefinds 1, amazonmusthaves 1, tiktokmademebuyit 0 (the all-time top videos of 2022).",
+      "enabled": true,
+      "actor": "clockworks~tiktok-hashtag-scraper",
+      "hashtags": ["founditonamazon", "gadgets", "kitchengadgets", "amazonfinds", "tiktokshopfinds", "petproducts", "beautyfinds", "carmusthaves"],
+      "hashtags_per_run": 3,
+      "results_per_hashtag": 30,
+      "max_age_days": 30,
+      "min_views": 50000,
+      "min_likes": 2000,
+      "ttl_hours": 72,
+      "retry_after_hours": 12,
+      "start_usd": 0.0,
+      "per_result_usd": 0.002,
+      "timeout_s": 600
+    }
+  },
+  "instagram": {
+    "hashtag": {
+      "_comment": "Viral Reels and posts of shopping hashtags via Apify apify/instagram-hashtag-scraper ($0.0023 a post, BRONZE): as tiktok.hashtag; min_views = Reels plays, min_likes for photos and carousels. 2 x 30 = $0.14 a run, ~$1.4 a month. Probe 2026-12-06, posts of the last 14 days among the first 8-10: amazonfinds 10/10, founditonamazon 8/8, amazonmusthaves 7/8, kitchengadgets 4/8, tiktokmademebuyit 2/10, viralproducts 0/8. Captions often link the seller's store, which goes to the dropship store validator.",
+      "enabled": true,
+      "actor": "apify~instagram-hashtag-scraper",
+      "hashtags": ["founditonamazon", "amazonfinds", "amazonmusthaves", "kitchengadgets"],
+      "hashtags_per_run": 2,
+      "results_per_hashtag": 30,
+      "max_age_days": 30,
+      "min_views": 20000,
+      "min_likes": 1000,
+      "ttl_hours": 72,
+      "retry_after_hours": 12,
+      "start_usd": 0.0,
+      "per_result_usd": 0.0023,
+      "timeout_s": 600
+    }
+  },
+  "social": {
+    "extract": {
+      "_comment": "Product names of TikTok/Instagram posts (tools/social_product_extract.py): a linked store product page first (free), otherwise Gemini model in batches of batch_size captions; about 8k tokens per 60 captions. Answers are cached per post (social_cache).",
+      "model": "gemini-3.5-flash-lite",
+      "batch_size": 40,
+      "max_caption_chars": 600
     }
   },
   "meta": {

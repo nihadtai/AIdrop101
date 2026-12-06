@@ -73,6 +73,7 @@ CREATE INDEX IF NOT EXISTS ix_obs_origin ON observations (origin);
 CREATE TABLE IF NOT EXISTS trend_cache (cache_key TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS cj_cache (cache_key TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ads_cache (cache_key TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS social_cache (cache_key TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS score_decisions (
     decision_id TEXT PRIMARY KEY, shown_at TEXT NOT NULL, user_id TEXT NOT NULL, thread_id TEXT NOT NULL DEFAULT '',
     cluster_id TEXT NOT NULL, title TEXT, category TEXT, country TEXT, final REAL, confidence REAL,
@@ -251,4 +252,5 @@ def prune(days: int = 120) -> int:
         conn.execute("DELETE FROM trend_cache WHERE fetched_at < ?", (cutoff,))
         conn.execute("DELETE FROM cj_cache WHERE fetched_at < ?", (cutoff,))
         conn.execute("DELETE FROM ads_cache WHERE fetched_at < ?", (cutoff,))
+        conn.execute("DELETE FROM social_cache WHERE fetched_at < ?", (cutoff,))
         return conn.total_changes - before

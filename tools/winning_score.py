@@ -61,6 +61,10 @@ DEFAULTS: Dict[str, Any] = {
         "tiktok_new_days": 60,       # launched this recently: a new product taking off
         # a Meta discovery query comes round every ~8 days (tools/meta_ads_library.py)
         "meta_stale_hours": 216,
+        # TikTok/Instagram hashtags are read every 72 hours (tools/hashtag_tracker.py)
+        "social_stale_hours": 168,
+        "social_full_views": 1000000,   # plays of the most viewed post for full points (log scale from 10k)
+        "social_fresh_days": 30,
     },
     "trend": {
         "enabled": True,
@@ -410,6 +414,66 @@ def _meta_ad_velocity(items: List[List[Dict[str, Any]]], now: datetime, cfg: Dic
     }
 
 
+SOCIAL_SOURCES = ("tiktok_video", "instagram_post")
+_SOCIAL_LABELS = {"tiktok_video": ("TikTok", "video"), "instagram_post": ("Instagram", "post")}
+# a platform counts once towards the cross-platform bonus (a TikTok Shop best seller and a
+# viral TikTok video are both TikTok)
+PLATFORM_OF = {
+    "amazon": "amazon", "shopify": "shopify", "tiktok_shop": "tiktok", "tiktok_video": "tiktok",
+    "instagram_post": "instagram", "meta_ad": "meta",
+}
+
+
+def _views_text(n: int) -> str:
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(n)
+
+
+def _social_velocity(
+    source: str, items: List[List[Dict[str, Any]]], now: datetime, cfg: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """
+    Velocity of a cluster's viral posts on one platform (``items`` = observations per post):
+    plays of the most viewed post, how many creators show the product, how fresh the newest
+    post is, and whether it keeps showing up in later runs. Attention, not sales: at most 85,
+    and partial while a single creator shows it.
+    """
+    window = timedelta(days=float(cfg["window_days"]))
+    series = [[r for r in _with_times(rows) if now - r["_at"] <= window] for rows in items]
+    series = [s for s in series if s]
+    if not series:
+        return None
+    latest_rows = [rows[-1] for rows in series]
+    best = max(latest_rows, key=lambda r: int(r.get("views") or 0))
+    views = int(best.get("views") or 0)
+    creators = {r.get("origin") or r["item_key"] for r in latest_rows}
+    ages = [(now - posted).total_seconds() / 86400 for r in latest_rows if (posted := radar_common.parse_iso(r.get("posted_at")))]
+    newest = min(ages, default=None)
+    dates = {r["_at"].date() for rows in series for r in rows}
+    repeated = len(dates) >= 2 and (max(dates) - min(dates)).days >= 3
+    full = max(float(cfg["social_full_views"]), 100000.0)
+
+    parts = {
+        "views": 35 * _clip(math.log10(max(views, 1) / 10000) / math.log10(full / 10000)),
+        "creators": 25 * _clip((len(creators) - 1) / 4),     # 5 creators -> full
+        "fresh": 15 * _clip(1 - (newest if newest is not None else 1e9) / float(cfg["social_fresh_days"])),
+        "persistence": 10.0 if repeated else 0.0,
+    }
+    platform, noun = _SOCIAL_LABELS[source]
+    facts = [f"{platform}: {len(series)} {noun}", f"ən çoxu {_views_text(views)} baxış"]
+    if len(creators) > 1:
+        facts.append(f"{len(creators)} yaradıcı")
+    if newest is not None:
+        facts.append(f"ən yenisi {newest:.0f} gün əvvəl")
+    if repeated:
+        facts.append(f"{len(dates)} skanda görünüb")
+    latest = max(latest_rows, key=lambda r: r["_at"])
+    return {
+        "score": sum(parts.values()), "parts": parts, "partial": len(creators) < 2, "latest_at": latest["_at"],
+        "stale_hours": float(cfg["social_stale_hours"]), "platform": PLATFORM_OF[source],
+        "evidence": _ev(source, ", ".join(facts), best.get("url") or "", best.get("observed_at") or ""),
+    }
+
+
 def velocity_pillar(
     observations: List[Dict[str, Any]],
     scans_by_origin: Dict[str, List[tuple]],
@@ -419,7 +483,9 @@ def velocity_pillar(
 ) -> PillarResult:
     now = now or datetime.now(timezone.utc)
     amazon: Dict[tuple, List[Dict[str, Any]]] = {}
-    by_source: Dict[str, Dict[str, List[Dict[str, Any]]]] = {"tiktok_shop": {}, "meta_ad": {}, "shopify": {}}
+    by_source: Dict[str, Dict[str, List[Dict[str, Any]]]] = {
+        "tiktok_shop": {}, "meta_ad": {}, "shopify": {}, **{s: {} for s in SOCIAL_SOURCES},
+    }
     for row in observations:
         if row["source"] == "amazon":
             amazon.setdefault((row["item_key"], row.get("origin") or ""), []).append(row)
@@ -432,14 +498,18 @@ def velocity_pillar(
     ]
     a = max(a_results, key=lambda r: r["score"], default=None)
     t = _tiktok_velocity(list(by_source["tiktok_shop"].values()), now, cfg)
+    social = [_social_velocity(s, list(by_source[s].values()), now, cfg) for s in SOCIAL_SOURCES]
     m = _meta_ad_velocity(list(by_source["meta_ad"].values()), now, cfg)
     s = _shopify_velocity(list(by_source["shopify"].values()), published_recently, now, cfg)
-    sides = [x for x in (a, t, m, s) if x]
+    for result, platform in ((a, "amazon"), (t, "tiktok"), (m, "meta"), (s, "shopify")):
+        if result:
+            result["platform"] = platform
+    sides = [x for x in (a, t, *social, m, s) if x]
     if not sides:
         return PillarResult()
 
     lead = max(sides, key=lambda r: r["score"])
-    cross = len(sides) >= 2
+    cross = len({r["platform"] for r in sides}) >= 2
     score = lead["score"] + (float(cfg["cross_platform_bonus"]) if cross else 0.0)
     # stale only when no platform has a recent enough reading (TikTok is read weekly)
     fresh = any(
@@ -766,11 +836,19 @@ def _retail_price(
     own = [r for r in _latest_value(observations, "shopify", "price").values() if r["price"] > 0]
     amazon = [r for r in _latest_value(observations, "amazon", "price").values() if r["price"] > 0]
     tiktok = [r for r in _latest_value(observations, "tiktok_shop", "price").values() if r["price"] > 0]
+    # the store page an ad (Meta discovery) or a post's link (TikTok, Instagram) leads to
+    landing = [
+        r for source in ("meta_ad", *SOCIAL_SOURCES)
+        for r in _latest_value(observations, source, "price").values() if r["price"] > 0
+    ]
     anchor = statistics.median(r["price"] for r in amazon) if amazon else None
     tiktok_price = round(statistics.median(r["price"] for r in tiktok), 2) if tiktok else None
     if own:
         return {"price": round(statistics.median(r["price"] for r in own), 2), "source": "shopify",
                 "url": own[0].get("url") or "", "amazon_price": anchor, "tiktok_price": tiktok_price}
+    if landing:
+        return {"price": round(statistics.median(r["price"] for r in landing), 2), "source": "store_landing",
+                "url": landing[0].get("url") or "", "amazon_price": anchor, "tiktok_price": tiktok_price}
     if anchor is None and tiktok_price:
         found = catalog.retail_price(query, tiktok_price, cfg["catalog_price_band"], int(cfg["catalog_min_stores"]))
         if found:
@@ -796,11 +874,14 @@ def _retail_price(
 
 
 def _search_image(observations: List[Dict[str, Any]]) -> str:
-    """Photo for the 1688 image search: Amazon, TikTok Shop, an advertised product page, then Shopify."""
-    for source in ("amazon", "tiktok_shop", "meta_ad", "shopify"):
+    """
+    Photo for the 1688 image search: Amazon, TikTok Shop, an advertised product page, then
+    Shopify, then a store product page linked by a post (a video cover is never searched).
+    """
+    for source in ("amazon", "tiktok_shop", "meta_ad", "shopify", *SOCIAL_SOURCES):
         images = [
             r["image"] for r in _latest_value(observations, source, "image").values()
-            if str(r["image"]).startswith("http")
+            if str(r["image"]).startswith("http") and (source not in SOCIAL_SOURCES or r.get("price"))
         ]
         if images:
             return images[-1]
