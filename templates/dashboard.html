@@ -1661,6 +1661,9 @@
                         <p style="margin: 0 0 8px 0;">
                             <strong>• Amazon Movers & Shakers / Hot New Releases:</strong> Amazon-un reytinq sıçrayışlarını izləyir. Qlobal meqa-brendləri (Apple, Nike, Lego və s.) avtomatik filtrləyir; cəmi 50–300 rəyi olan, lakin satış reytinqi ilk sıralara yüksələn <em>doymamış (unsaturated)</em> Dropshipping potensiallı məhsulları aşkar edir.
                         </p>
+                        <p style="margin: 0 0 8px 0;">
+                            <strong>• TikTok, Instagram və Meta (1-ci agent, Apify ilə pullu):</strong> TikTok Shop-un həftəlik bestsellerləri, alış-veriş heşteqlərinin viral video və postları (məhsul adını Gemini çıxarır) və Facebook/Instagram-da uzun müddət aktiv qalan reklamlar da namizəd və sübut kimi toplanır. Reklam verən dropship mağazalar yoxlanılıb aşağıdakı "Kəşf olunan mağazalar" siyahısına əlavə olunur. Hər mənbənin bu dövr üçün ayrıca xərc limiti var.
+                        </p>
                         <p style="margin: 0;">
                             <strong>• Avtomatik Gündəlik Abunəlik (Gündə 1 Dəfə):</strong> Əl ilə skan etməyə ehtiyac yoxdur! E-poçt ünvanınızı qeyd edib abunə olduqda, sistem arxa planda topladığı qazanan məhsulların hesabatını <strong>gündə yalnız 1 dəfə (hər səhər 09:00-da)</strong> avtomatik olaraq mail hesabınıza göndərir.
                         </p>
@@ -1729,6 +1732,25 @@
                     <div style="background: #0f0f23; border: 1px solid #232345; border-radius: 10px; padding: 14px; text-align: center;">
                         <div style="font-size: 12px; color: #8892b0;">Amazon Doymamış Trendlər</div>
                         <div id="radarStatAmazonSignals" style="font-size: 22px; font-weight: 800; color: #ff9900; margin-top: 4px;">34 məhsul</div>
+                    </div>
+                </div>
+
+                <!-- 1-Cİ AGENTİN PULLU MƏNBƏLƏRİ: APIFY XƏRCİ VƏ KƏŞF OLUNAN MAĞAZALAR -->
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; margin-bottom: 22px;">
+                    <div style="background: #0f0f23; border: 1px solid #232345; border-radius: 10px; padding: 14px 16px;">
+                        <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 10px; flex-wrap: wrap;">
+                            <h4 style="margin: 0; color: #fff; font-size: 14px; font-weight: 700;">💳 Apify xərci (bu dövr, mənbələr üzrə)</h4>
+                            <span id="radarApifyTotal" style="font-size: 12px; color: #8892b0;">Yüklənir...</span>
+                        </div>
+                        <div id="radarApifyPurposes" style="font-size: 12px; color: #c9c9e8;"></div>
+                    </div>
+                    <div style="background: #0f0f23; border: 1px solid #232345; border-radius: 10px; padding: 14px 16px;">
+                        <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 10px; flex-wrap: wrap;">
+                            <h4 style="margin: 0; color: #fff; font-size: 14px; font-weight: 700;">🏪 Kəşf olunan dropship mağazalar</h4>
+                            <span id="radarStoresSummary" style="font-size: 12px; color: #8892b0;">Yüklənir...</span>
+                        </div>
+                        <div id="radarDiscoveredStores" style="font-size: 12px; color: #c9c9e8; max-height: 280px; overflow-y: auto;"></div>
+                        <div id="radarStoresAlert" style="margin-top: 8px; font-size: 12px; color: #ef476f; display: none;"></div>
                     </div>
                 </div>
 
@@ -4303,7 +4325,10 @@
             const margin = hasMargin
                 ? `$${Number(p.retail_price_usd).toFixed(2)} / $${Number(p.landed_cost_usd).toFixed(2)} = <strong style="color: var(--success);">${escapeHTML(String(p.margin_multiple))}x</strong>${p.margin_verified ? '' : ' (təxmini)'}`
                 : 'data yoxdur';
-            const links = [['velocity', 0], ['trend', 0], ['margin', -1]].map(([key, pick]) => {
+            const badges = sourceBadgesHtml(p);
+            // the badges already link to where it was seen; without them the first velocity proof does
+            const linkKeys = badges ? [['trend', 0], ['margin', -1]] : [['velocity', 0], ['trend', 0], ['margin', -1]];
+            const links = linkKeys.map(([key, pick]) => {
                 const evidence = (p.pillars[key] || {}).evidence || [];
                 const e = evidence.length ? evidence[pick < 0 ? evidence.length - 1 : pick] : null;
                 if (!e || !/^https?:\/\//i.test(e.url || '')) return '';
@@ -4314,10 +4339,30 @@
                     <strong style="color: #fff; font-size: 14px;">📊 ${escapeHTML(String(p.winning_score))}/100</strong>
                     <span style="color: #8892b0;">data əhatəsi ${Math.round((p.score_confidence || 0) * 100)}%</span>
                 </div>
+                ${badges}
                 ${pillarRows}
                 ${row('Satış / maya', margin)}
                 ${links ? `<div style="margin-top: 6px;">🔗 ${links}</div>` : ''}
             </div>`;
+        }
+
+        // Where a radar product was seen (backend: winning_score.source_badges), each linking to its proof.
+        const SOURCE_BADGE_COLORS = {
+            amazon: '#ff9900', shopify: '#95bf47', tiktok_shop: '#fe2c55', tiktok_video: '#25f4ee',
+            instagram_post: '#e1306c', meta_ad: '#4a90f5', meta_ads: '#4a90f5',
+        };
+        function sourceBadgesHtml(p) {
+            const badges = p.source_badges || [];
+            if (!badges.length) return '';
+            return `<div style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px;">${badges.map(b => {
+                const color = SOURCE_BADGE_COLORS[b.source] || '#8892b0';
+                const style = `display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 700; color: ${color}; border: 1px solid ${color}; background: ${color}1f; text-decoration: none;`;
+                const label = escapeHTML(String(b.label || b.source || ''));
+                const title = escapeHTML(String(b.value || ''));
+                return /^https?:\/\//i.test(b.url || '')
+                    ? `<a href="${escapeHTML(b.url)}" title="${title}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" style="${style}">${label} ↗</a>`
+                    : `<span title="${title}" style="${style}">${label}</span>`;
+            }).join('')}</div>`;
         }
 
         function buildMetaAdsUrl(p) {
@@ -4760,6 +4805,7 @@
                 modal.style.display = 'flex';
                 fetchRadarData();
                 fetchRadarSubscribers();
+                fetchRadarSources();
             }
         }
 
@@ -4819,6 +4865,130 @@
             } catch (e) {
                 console.error("Error loading radar data:", e);
             }
+        }
+
+        const APIFY_PURPOSE_LABELS = {
+            tiktok_shop: 'TikTok Shop', tiktok_hashtag: 'TikTok heşteqləri', instagram_hashtag: 'Instagram heşteqləri',
+            meta_ads_discovery: 'Meta reklam kəşfi', meta_ads_check: 'Meta reklam yoxlaması',
+            '1688': '1688 şəkil axtarışı', trends: 'Google Trends', movers: 'Amazon Movers',
+        };
+        // shopify_store_validator check names and drop reasons
+        const STORE_REJECT_LABELS = {
+            catalogue: 'kataloq bağlı və ya azdır', 'no catalogue': 'kataloq bağlıdır', best_selling: 'best-selling bağlıdır',
+            active: 'yenilənmir', price: 'qiymət aralığı uyğun deyil', generic: 'brend mağazası',
+            category: 'kateqoriya tapılmadı', no_ads: 'reklamı dayanıb', removed_by_user: 'əl ilə silinib', error: 'bağlantı xətası',
+        };
+        const money = v => `$${Number(v || 0).toFixed(2)}`;
+        let radarDiscoveryCfg = {};
+
+        async function fetchRadarSources() {
+            try {
+                const res = await fetch('/api/radar/sources');
+                if (!res.ok) return;
+                const data = await res.json();
+                renderApifySpend(data.apify || {});
+                renderDiscoveredStores(data);
+            } catch (e) {
+                console.error('Error loading radar sources:', e);
+            }
+        }
+
+        function renderApifySpend(a) {
+            const totalEl = document.getElementById('radarApifyTotal');
+            const listEl = document.getElementById('radarApifyPurposes');
+            if (!totalEl || !listEl) return;
+            const where = a.source === 'apify_account' ? 'Apify hesabı' : 'lokal jurnal';
+            const cycle = a.cycle_start ? ` · ${a.cycle_start} – ${a.cycle_end || ''}` : (a.cycle_end ? ` · ${a.cycle_end}-dək` : '');
+            totalEl.textContent = `${money(a.used_usd)} / ${money(a.budget_usd)} (${where}${cycle})`;
+            const spent = a.by_purpose || {}, caps = a.purpose_caps || {};
+            const names = [...new Set([...Object.keys(caps), ...Object.keys(spent)])]
+                .sort((x, y) => (spent[y] || 0) - (spent[x] || 0));
+            if (!names.length) {
+                listEl.innerHTML = `<span style="color: #64748b; font-style: italic;">Bu dövrdə xərc yoxdur.</span>`;
+                return;
+            }
+            listEl.innerHTML = names.map(name => {
+                const used = Number(spent[name] || 0), cap = caps[name];
+                const off = cap != null && Number(cap) === 0;
+                const share = cap ? Math.min(1, used / Number(cap)) : 0;
+                const color = share >= 0.9 ? '#ef476f' : share >= 0.6 ? '#ffd166' : '#06d6a0';
+                const right = off ? '<span style="color: #64748b;">söndürülü</span>'
+                    : `${money(used)}${cap != null ? ` / ${money(cap)}` : ''}`;
+                return `<div style="margin-bottom: 7px;">
+                    <div style="display: flex; justify-content: space-between; gap: 8px;">
+                        <span>${escapeHTML(APIFY_PURPOSE_LABELS[name] || name)}</span><span>${right}</span>
+                    </div>
+                    ${cap ? `<div style="height: 4px; background: #23234a; border-radius: 2px; margin-top: 3px;"><div style="height: 4px; width: ${(share * 100).toFixed(1)}%; background: ${color}; border-radius: 2px;"></div></div>` : ''}
+                </div>`;
+            }).join('');
+        }
+
+        function renderDiscoveredStores(data) {
+            const summaryEl = document.getElementById('radarStoresSummary');
+            const listEl = document.getElementById('radarDiscoveredStores');
+            if (!summaryEl || !listEl) return;
+            const stores = data.stores || [];
+            const reasons = Object.entries(data.rejected_reasons || {})
+                .map(([k, n]) => `${STORE_REJECT_LABELS[k] || k}: ${n}`).join(', ');
+            summaryEl.textContent = `${stores.length} mağaza · ${data.rejected_total || 0} rədd edilib`;
+            summaryEl.title = reasons;
+            const cfg = radarDiscoveryCfg = data.discovery || {};
+            if (!stores.length) {
+                listEl.innerHTML = `<span style="color: #64748b; font-style: italic;">Hələ mağaza tapılmayıb. Meta reklam kəşfi reklam verən mağazaları yoxlayıb bura əlavə edir.</span>`;
+                return;
+            }
+            const days = ts => ts ? Math.max(0, Math.round((Date.now() - new Date(ts).getTime()) / 86400000)) : null;
+            const btn = 'background: #191932; border: 1px solid #2d2d55; color: #c9c9e8; border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer;';
+            listEl.innerHTML = stores.map(s => {
+                const v = s.validator || {};
+                const adDays = days(s.ad_started), seen = days(s.last_ad_seen);
+                const facts = [
+                    s.category, v.products != null ? `${v.products} məhsul` : '',
+                    v.median_price != null ? `median ${money(v.median_price)}` : '',
+                    adDays != null ? `reklam ${adDays} gündür` : '',
+                    seen != null && seen > 0 ? `son reklam ${seen} gün əvvəl` : '',
+                ].filter(Boolean).map(x => escapeHTML(String(x))).join(' · ');
+                const domain = escapeHTML(s.domain);
+                const ad = /^https?:\/\//i.test(s.ad_url || '') ? ` <a href="${escapeHTML(s.ad_url)}" target="_blank" rel="noopener noreferrer" style="color: #7cb3ff;">reklam linki</a>` : '';
+                return `<div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 7px 0; border-bottom: 1px solid #1d1d3a;">
+                    <div style="min-width: 0;">
+                        <a href="https://${domain}" target="_blank" rel="noopener noreferrer" style="color: #fff; font-weight: 600; text-decoration: none;">${s.pinned ? '📌 ' : ''}${domain}</a>
+                        ${s.page_name ? `<span style="color: #8892b0;"> · ${escapeHTML(String(s.page_name))}</span>` : ''}
+                        <div style="color: #8892b0; font-size: 11px; margin-top: 2px;">${facts}${ad}</div>
+                    </div>
+                    <div style="display: flex; gap: 6px; flex-shrink: 0;">
+                        <button data-domain="${domain}" data-pinned="${s.pinned ? '1' : ''}" onclick="toggleDiscoveredPin(this)" title="${s.pinned ? 'Sabitləməni götür' : `Reklamı ${cfg.drop_after_days_without_ads || 30} gün görünməsə də saxla`}" style="${btn}">${s.pinned ? 'Sabitləməni götür' : 'Sabitlə'}</button>
+                        <button data-domain="${domain}" onclick="removeDiscoveredStore(this)" title="Siyahıdan çıxar" style="${btn} color: #ef476f;">Sil</button>
+                    </div>
+                </div>`;
+            }).join('');
+        }
+
+        async function postDiscoveredStore(path, body) {
+            const alertEl = document.getElementById('radarStoresAlert');
+            if (alertEl) alertEl.style.display = 'none';
+            try {
+                const res = await fetch(path, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+                });
+                if (!res.ok) {
+                    const err = await res.json().catch(() => ({}));
+                    throw new Error(err.detail || `HTTP ${res.status}`);
+                }
+                await fetchRadarSources();
+            } catch (e) {
+                if (alertEl) { alertEl.textContent = `Alınmadı: ${e.message}`; alertEl.style.display = 'block'; }
+            }
+        }
+
+        function toggleDiscoveredPin(el) {
+            postDiscoveredStore('/api/radar/discovered-stores/pin', { domain: el.dataset.domain, pinned: !el.dataset.pinned });
+        }
+
+        function removeDiscoveredStore(el) {
+            const wait = radarDiscoveryCfg.revalidate_days || 30;
+            if (!confirm(`${el.dataset.domain} kəşf olunan mağazalardan silinsin? ${wait} gün ərzində yenidən əlavə olunmayacaq.`)) return;
+            postDiscoveredStore('/api/radar/discovered-stores/remove', { domain: el.dataset.domain });
         }
 
         async function fetchRadarSubscribers() {

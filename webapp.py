@@ -277,6 +277,11 @@ class RadarScanRequest(BaseModel):
     top_n: Optional[int] = 20
 
 
+class DiscoveredStoreRequest(BaseModel):
+    domain: str
+    pinned: Optional[bool] = None  # /pin only
+
+
 # ══════════════════════════════ Pipeline Runner ═══════════════════════════════
 
 async def _run_pipeline_task(
@@ -1733,6 +1738,52 @@ async def get_radar_unified():
     except Exception as e:
         logger.error(f"Error reading unified_latest.json: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/radar/sources")
+async def get_radar_sources():
+    """Agent 1's paid sources: this Apify cycle's spending per purpose and the discovered dropship stores."""
+    from tools import apify_adapter, shopify_store_validator
+
+    apify = await asyncio.to_thread(apify_adapter.budget_status)
+    apify["purpose_caps"] = {k: v for k, v in (apify.get("purpose_caps") or {}).items() if not str(k).startswith("_")}
+    data = shopify_store_validator.load_discovered()
+    stores = [
+        {"domain": domain, **rec}
+        for domain, rec in sorted(data["stores"].items(), key=lambda kv: (str(kv[1].get("category") or ""), kv[0]))
+    ]
+    rejected: Dict[str, int] = {}
+    for rec in data["rejected"].values():
+        for reason in rec.get("failed") or ["?"]:
+            reason = "error" if ":" in reason else reason  # "ConnectError: ..." from check_store
+            rejected[reason] = rejected.get(reason, 0) + 1
+    return {
+        "success": True,
+        "apify": apify,
+        "stores": stores,
+        "rejected_total": len(data["rejected"]),
+        "rejected_reasons": rejected,
+        "discovery": shopify_store_validator.settings(),
+    }
+
+
+@app.post("/api/radar/discovered-stores/remove")
+async def remove_discovered_store(req: DiscoveredStoreRequest):
+    from tools import shopify_store_validator
+
+    if not shopify_store_validator.remove(req.domain):
+        raise HTTPException(status_code=404, detail="Bu mağaza kəşf olunanlar siyahısında yoxdur.")
+    _add_log(f"🗑️ Kəşf olunan mağaza silindi: {req.domain}", "info")
+    return {"success": True}
+
+
+@app.post("/api/radar/discovered-stores/pin")
+async def pin_discovered_store(req: DiscoveredStoreRequest):
+    from tools import shopify_store_validator
+
+    if not shopify_store_validator.set_pinned(req.domain, bool(req.pinned)):
+        raise HTTPException(status_code=404, detail="Bu mağaza kəşf olunanlar siyahısında yoxdur.")
+    return {"success": True}
 
 
 @app.post("/api/radar/scan")

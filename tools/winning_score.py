@@ -424,6 +424,35 @@ PLATFORM_OF = {
 }
 
 
+SOURCE_LABELS = {
+    "amazon": "Amazon", "shopify": "Shopify", "tiktok_shop": "TikTok Shop", "tiktok_video": "TikTok",
+    "instagram_post": "Instagram", "meta_ad": "Meta", "meta_ads": "Meta",
+}
+
+
+def source_badges(pillars: Dict[str, Any]) -> List[Dict[str, str]]:
+    """
+    One badge per place a product was seen, for the cards: ``{"source", "label", "value", "url"}``
+    of every velocity side (ranking list, best sellers, viral posts, advertised store pages), then
+    Meta when the Ad Library check found active ads. ``pillars`` holds ``PillarResult``s or their dicts.
+    """
+    def part(name: str) -> Dict[str, Any]:
+        p = pillars.get(name) or {}
+        return p.to_dict() if isinstance(p, PillarResult) else p
+
+    out: List[Dict[str, str]] = []
+    for e in part("velocity").get("evidence") or []:
+        if e.get("source") in SOURCE_LABELS and all(b["source"] != e["source"] for b in out):
+            out.append({"source": e["source"], "label": SOURCE_LABELS[e["source"]],
+                        "value": e.get("value") or "", "url": e.get("url") or ""})
+    ads = part("ads")
+    if ads.get("available") and (ads.get("details") or {}).get("active_ads") and not any(b["label"] == "Meta" for b in out):
+        e = (ads.get("evidence") or [{}])[0]
+        out.append({"source": e.get("source") or "meta_ads", "label": "Meta",
+                    "value": e.get("value") or "", "url": e.get("url") or ""})
+    return out
+
+
 def _views_text(n: int) -> str:
     return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(n)
 

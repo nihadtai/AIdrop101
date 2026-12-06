@@ -30,15 +30,49 @@ const PILLARS: [string, string][] = [
   ["ads", "Ads"],
 ];
 
+// Where a radar product was seen (backend: winning_score.source_badges).
+const SOURCE_COLORS: Record<string, string> = {
+  amazon: "#ff9900",
+  shopify: "#95bf47",
+  tiktok_shop: "#fe2c55",
+  tiktok_video: "#25f4ee",
+  instagram_post: "#e1306c",
+  meta_ad: "#4a90f5",
+  meta_ads: "#4a90f5",
+};
+
+function SourceBadges({ badges }: { badges: any[] }) {
+  return (
+    <div className="mb-1.5 flex flex-wrap gap-1.5">
+      {badges.map((b) => {
+        const color = SOURCE_COLORS[b.source] || "#8892b0";
+        const style = { color, borderColor: color, background: `${color}1f` };
+        const cls = "rounded-full border px-2 py-[1px] text-[10.5px] font-medium";
+        return /^https?:\/\//i.test(b.url || "") ? (
+          <a key={b.source} href={b.url} title={b.value} target="_blank" rel="noreferrer" className={`${cls} hover:underline`} style={style}>
+            {b.label} ↗
+          </a>
+        ) : (
+          <span key={b.source} title={b.value} className={cls} style={style}>
+            {b.label}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
 // Winning score, pillars, margin and evidence links of a radar product (values come from the backend).
 function ProductScore({ product: p }: { product: any }) {
   if (p.winning_score == null || !p.pillars) {
     return <div className="mt-3 text-[11.5px] text-[var(--ink-tertiary)]">Score: no data</div>;
   }
   const hasMargin = p.margin_multiple && p.retail_price_usd != null && p.landed_cost_usd != null;
+  const badges: any[] = p.source_badges || [];
+  // the badges already link to where it was seen; without them the first velocity proof does
   const links = (
     [
-      ["velocity", 0],
+      ...(badges.length ? [] : [["velocity", 0]]),
       ["trend", 0],
       ["margin", -1],
     ] as [string, number][]
@@ -56,6 +90,7 @@ function ProductScore({ product: p }: { product: any }) {
           data coverage {Math.round((p.score_confidence || 0) * 100)}%
         </span>
       </div>
+      {badges.length > 0 && <SourceBadges badges={badges} />}
       {PILLARS.map(([key, label]) => {
         const pillar = p.pillars[key];
         const flags = [pillar?.partial && "partial", pillar?.stale && "stale"].filter(Boolean).join(", ");

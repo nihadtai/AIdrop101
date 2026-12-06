@@ -81,10 +81,15 @@ def _score_lines(product: Dict[str, Any]) -> List[str]:
             continue
         flags = [text for flag, text in (("partial", "natamam"), ("stale", "köhnə")) if pillar.get(flag)]
         parts.append(f"{label}: {pillar['score']:.0f}" + (f" ({', '.join(flags)})" if flags else ""))
+    from tools.winning_score import source_badges
+
+    badges = source_badges(pillars)
     lines = [
         f"📊 Bal: {score}/100 | data əhatəsi: {product.get('score_confidence') or 0:.0%}",
         " · ".join(parts),
     ]
+    if badges:
+        lines.append("🧭 Mənbələr: " + " · ".join(b["label"] for b in badges))
 
     multiple, retail = product.get("margin_multiple"), product.get("retail_price_usd")
     landed = product.get("landed_cost_usd")
@@ -102,11 +107,17 @@ def _score_lines(product: Dict[str, Any]) -> List[str]:
     if market != "US":  # Agent 1 scored for the user's market
         lines.append(f"🌍 Siqnal və qiymət: ABŞ · trend və çatdırılma: {market}")
 
-    # one link per kind of proof: ranking list, search trend, ads, supplier
-    for key, pick in (("velocity", 0), ("trend", 0), ("ads", 0), ("margin", -1)):
+    # one link per source it was seen on, then per kind of proof: search trend, ads, supplier
+    links = [(b["source"], b["url"]) for b in badges]
+    for key, pick in (("trend", 0), ("ads", 0), ("margin", -1)):
         evidence = (pillars.get(key) or {}).get("evidence") or []
-        if evidence and evidence[pick].get("url"):
-            lines.append(f"🔗 {evidence[pick].get('source', key)}: {evidence[pick]['url']}")
+        if evidence:
+            links.append((evidence[pick].get("source", key), evidence[pick].get("url") or ""))
+    shown = set()
+    for source, url in links:
+        if url and url not in shown:
+            shown.add(url)
+            lines.append(f"🔗 {source}: {url}")
     return lines
 
 

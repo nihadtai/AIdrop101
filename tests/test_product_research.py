@@ -283,6 +283,39 @@ def test_approval_message_shows_score_margin_and_links():
     assert "🔗 meta_ads: https://www.facebook.com/ads/library/?q=oil" in lines
 
 
+def test_source_badges_one_per_place_with_links():
+    from workflows.pipeline import _score_lines
+
+    r = _result("cl_oil", "Oil Dispenser", "oil dispenser", 80, multiple=6.67)
+    r["pillars"]["velocity"] = ws.PillarResult(score=70.0, available=True, evidence=[
+        ws._ev("amazon", "movers: #3", "https://amazon.com/dp/cl_oil"),
+        ws._ev("tiktok_video", "TikTok: 2 video, ən çoxu 1.2M baxış", "https://www.tiktok.com/@a/video/1"),
+        ws._ev("instagram_post", "Instagram: 1 post", ""),
+        ws._ev("meta_ad", "Meta reklamı: 4 aktiv reklam", "https://shop.com/products/oil"),
+    ])
+    r["pillars"]["ads"] = ws.PillarResult(score=60.0, available=True, details={"active_ads": 40}, evidence=[
+        ws._ev("meta_ads", "40 aktiv reklam (FB/IG)", "https://www.facebook.com/ads/library/?q=oil")])
+    product = pr._score_fields(r)
+    assert [(b["label"], b["url"]) for b in product["source_badges"]] == [
+        ("Amazon", "https://amazon.com/dp/cl_oil"), ("TikTok", "https://www.tiktok.com/@a/video/1"),
+        ("Instagram", ""), ("Meta", "https://shop.com/products/oil"),   # Meta once: the discovery side
+    ]
+    assert pr._template_copy(r)["wow_factor"].startswith("Radar signals: seen on Amazon, TikTok, Instagram, Meta")
+
+    lines = _score_lines(product)
+    assert "🧭 Mənbələr: Amazon · TikTok · Instagram · Meta" in lines
+    links = [line for line in lines if line.startswith("🔗")]
+    assert links[:3] == ["🔗 amazon: https://amazon.com/dp/cl_oil", "🔗 tiktok_video: https://www.tiktok.com/@a/video/1",
+                         "🔗 meta_ad: https://shop.com/products/oil"]
+    assert "🔗 meta_ads: https://www.facebook.com/ads/library/?q=oil" in links and len(links) == len(set(links))
+
+    # an Ad Library check alone is a Meta badge; a check without active ads is not
+    only_ads = {"ads": r["pillars"]["ads"].to_dict()}
+    assert [b["source"] for b in ws.source_badges(only_ads)] == ["meta_ads"]
+    only_ads["ads"]["details"]["active_ads"] = 0
+    assert ws.source_badges(only_ads) == [] and ws.source_badges({}) == []
+
+
 # ── Google Search Grounding gate (agents/base.py) ─────────────────────────────
 
 class _FakeModels:

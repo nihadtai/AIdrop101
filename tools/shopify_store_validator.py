@@ -355,7 +355,7 @@ def refresh(*, http: Optional[PoliteSession] = None, now: Optional[datetime] = N
     stores = data["stores"]
 
     for domain, rec in list(stores.items()):
-        if _days_since(rec.get("last_ad_seen"), now) > float(cfg["drop_after_days_without_ads"]):
+        if not rec.get("pinned") and _days_since(rec.get("last_ad_seen"), now) > float(cfg["drop_after_days_without_ads"]):
             stores.pop(domain)
             data["rejected"][domain] = {"checked_at": now_iso, "failed": ["no_ads"]}
             out["removed"].append(domain)
@@ -400,5 +400,20 @@ def remove(domain: str) -> bool:
             return False
         data["stores"].pop(domain)
         data["rejected"][domain] = {"checked_at": radar_common.utc_now_iso(), "failed": ["removed_by_user"]}
+        _save(data)
+    return True
+
+
+def set_pinned(domain: str, pinned: bool) -> bool:
+    """Keep a store (dashboard) even when its ads stop: only a failed re-check drops it."""
+    domain = normalise_domain(domain)
+    with _FILE_LOCK:
+        data = load_discovered()
+        if domain not in data["stores"]:
+            return False
+        if pinned:
+            data["stores"][domain]["pinned"] = True
+        else:
+            data["stores"][domain].pop("pinned", None)
         _save(data)
     return True

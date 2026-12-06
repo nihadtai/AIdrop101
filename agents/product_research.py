@@ -321,6 +321,7 @@ def _score_fields(r: Dict[str, Any]) -> Dict[str, Any]:
         "margin_verified": bool(details.get("margin_verified")),
         "supplier_hint": details.get("supplier_hint"),
         "evidence_links": list(dict.fromkeys(u for u in links if u))[:8],
+        "source_badges": winning_score.source_badges(r["pillars"]),
         "margin_source": f"{details.get('cost_source')}+{details.get('retail_source')}" if multiple else "unknown",
     }
     if multiple:
@@ -336,7 +337,8 @@ def _template_copy(r: Dict[str, Any]) -> Dict[str, str]:
     ratio = r["pillars"]["trend"].details.get("ratio")
     signals = []
     if velocity:
-        signals.append(f"seen on {velocity[0]['source'].title()} ranking lists")
+        places = dict.fromkeys(winning_score.SOURCE_LABELS.get(e["source"], e["source"].title()) for e in velocity)
+        signals.append("seen on " + ", ".join(places))
     if ratio:
         signals.append(f"search interest {ratio:.2f}x versus the earlier period")
     return {

@@ -129,6 +129,51 @@ def test_refresh_drops_stores_without_ads_or_failing_again(radar):
     assert out == {"removed": ["c-drop.com"], "rechecked": 1}
 
 
+def test_pinned_store_stays_without_ads_but_not_when_it_fails(radar):
+    fresh = [_product(f"Portable Electric Kitchen Chopper Model {i}", updated="2027-01-05T10:00:00Z") for i in range(25)]
+    stores = _Stores({"a-drop.com": fresh, "b-drop.com": _dropship("Kitchen Chopper")})
+    ssv.consider_candidates([_cand("a-drop.com"), _cand("b-drop.com")], http=stores, now=NOW)
+    assert ssv.set_pinned("https://www.A-Drop.com/", True) and not ssv.set_pinned("nope.com", True)
+    assert ssv.load_discovered()["stores"]["a-drop.com"]["pinned"] is True
+
+    out = ssv.refresh(http=stores, now=NOW + timedelta(days=31))  # no ads for 31 days; a-drop re-checked, ok
+    assert out == {"removed": ["b-drop.com"], "rechecked": 1} and ssv.discovered_domains() == ["a-drop.com"]
+    stores.stores["a-drop.com"] = _dropship("Kitchen Chopper", n=5)  # pinned, but the catalogue is gone
+    assert ssv.refresh(http=stores, now=NOW + timedelta(days=62))["removed"] == ["a-drop.com"]
+
+    stores.stores["b-drop.com"] = [_product(f"Electric Kitchen Chopper Set {i}", updated="2027-02-10T10:00:00Z") for i in range(25)]
+    assert ssv.consider_candidates([_cand("b-drop.com")], http=stores, now=NOW + timedelta(days=70))["added"] == ["b-drop.com"]
+    assert ssv.set_pinned("b-drop.com", True) and ssv.set_pinned("b-drop.com", False)
+    assert "pinned" not in ssv.load_discovered()["stores"]["b-drop.com"]
+    assert ssv.remove("b-drop.com") and ssv.load_discovered()["rejected"]["b-drop.com"]["failed"] == ["removed_by_user"]
+
+
+def test_dashboard_sources_endpoint(radar, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import tools.apify_adapter as aa
+    import webapp
+
+    monkeypatch.setattr(aa, "budget_status", lambda: {
+        "source": "local_ledger", "used_usd": 2.5, "budget_usd": 19.0,
+        "by_purpose": {"tiktok_hashtag": 0.28}, "purpose_caps": {"_comment": "x", "tiktok_hashtag": 2.0},
+    })
+    stores = _Stores({"chop-drop.com": _dropship("Kitchen Chopper")})
+    ssv.consider_candidates([_cand("chop-drop.com"), _cand("gone.com")], http=stores, now=NOW)
+    client = TestClient(webapp.app)
+
+    data = client.get("/api/radar/sources").json()
+    assert data["apify"]["purpose_caps"] == {"tiktok_hashtag": 2.0}  # comments are not caps
+    assert [s["domain"] for s in data["stores"]] == ["chop-drop.com"] and data["stores"][0]["category"] == "kitchen"
+    assert data["rejected_total"] == 1 and data["rejected_reasons"] == {"catalogue": 1}
+
+    assert client.post("/api/radar/discovered-stores/pin", json={"domain": "chop-drop.com", "pinned": True}).status_code == 200
+    assert client.get("/api/radar/sources").json()["stores"][0]["pinned"] is True
+    assert client.post("/api/radar/discovered-stores/remove", json={"domain": "chop-drop.com"}).status_code == 200
+    assert client.post("/api/radar/discovered-stores/remove", json={"domain": "chop-drop.com"}).status_code == 404
+    assert client.get("/api/radar/sources").json()["stores"] == []
+
+
 def test_discovered_stores_are_scanned_as_dropship_stores(radar, monkeypatch):
     stores = _Stores({"chop-drop.com": _dropship("Kitchen Chopper")})
     ssv.consider_candidates([_cand("chop-drop.com")], http=stores, now=NOW)
