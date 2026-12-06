@@ -274,6 +274,13 @@ def test_approval_message_shows_score_margin_and_links():
     assert "🌍" not in text  # US market: nothing to say
     product["market_country"] = "GB"
     assert "🌍 Siqnal və qiymət: ABŞ · trend və çatdırılma: GB" in _score_lines(product)
+    assert not any(line.startswith("📣") for line in _score_lines(product))
+
+    product["pillars"]["ads"] = ws.PillarResult(score=92.0, available=True, evidence=[ws._ev(
+        "meta_ads", "129 aktiv reklam (FB/IG), ən uzunu 87 gün", "https://www.facebook.com/ads/library/?q=oil")]).to_dict()
+    lines = _score_lines(product)
+    assert "📣 Reklam: 129 aktiv reklam (FB/IG), ən uzunu 87 gün" in lines and "Reklam: 92" in lines[1]
+    assert "🔗 meta_ads: https://www.facebook.com/ads/library/?q=oil" in lines
 
 
 # ── Google Search Grounding gate (agents/base.py) ─────────────────────────────

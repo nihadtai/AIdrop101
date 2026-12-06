@@ -30,11 +30,16 @@ def _checks() -> List[Tuple[str, Optional[str], List[Check]]]:
     radar = radar_common.load_radar_config()
     movers = radar.get("apify", {}).get("movers", {})
     meta = (radar.get("meta") or {}).get("discovery") or {}
+    check = (radar.get("meta") or {}).get("check") or {}
     tiktok = (radar.get("tiktok") or {}).get("shop") or {}
     return [
         ("Meta Ad Library", meta.get("actor"), [
             ("meta.discovery.start_usd", meta.get("start_usd"), "apify-actor-start"),
             ("meta.discovery.per_result_usd", meta.get("per_result_usd"), "apify-default-dataset-item"),
+        ]),
+        ("Meta Ad Library (namizəd yoxlaması)", check.get("actor"), [
+            ("meta.check.start_usd", check.get("start_usd"), "apify-actor-start"),
+            ("meta.check.per_result_usd", check.get("per_result_usd"), "apify-default-dataset-item"),
         ]),
         ("TikTok Shop top products", tiktok.get("actor"), [
             ("tiktok.shop.start_usd", tiktok.get("start_usd"), "apify-actor-start"),

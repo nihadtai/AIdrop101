@@ -533,6 +533,21 @@
           "tiktok made me buy it travel"
         ]
       }
+    },
+    "check": {
+      "_comment": "Ad check of a scored candidate (ads pillar): the Ad Library search of its keyword (keyword_unordered = all words anywhere in the ad; keyword_exact_phrase missed most ads of the radar's 3-word queries), active ads in the country. The search's total = active ads; the first page gives advertisers, ads running long_running_days+ and ads started in the last new_days. ads_per_keyword is the actor's per-URL limit, which it passes by up to a page of 30 (10 -> about 30 ads). Only for candidates with a margin, during Agent 1's enrichment; cached ttl_hours. ~$0.023 a keyword, at most 9 per Agent 1 run (~$0.20).",
+      "enabled": true,
+      "actor": "curious_coder~facebook-ads-library-scraper",
+      "country": "US",
+      "search_type": "keyword_unordered",
+      "ads_per_keyword": 10,
+      "batch_size": 10,
+      "ttl_hours": 72,
+      "long_running_days": 14,
+      "new_days": 7,
+      "start_usd": 5e-05,
+      "per_result_usd": 0.00075,
+      "timeout_s": 300
     }
   },
   "scoring": {
@@ -574,9 +589,10 @@
       ]
     },
     "ads": {
-      "_comment": "Off: no ads data source is connected yet, so the pillar shows 'data yoxdur' and does not count. To use it, connect a source in ads_pillar (tools/winning_score.py), then set enabled true and a weight; the other weights are renormalised.",
-      "enabled": false,
-      "weight": 0.0
+      "_comment": "Ads on Facebook/Instagram from the Meta Ad Library check of the keyword (meta.check), else the cluster's own Meta discovery ads (partial). Score = 35 x ads running 14+ days / long_running_full + 25 x advertisers + 20 x active ads (log, active_ads_full = full) + 20 x ads started in the last 7 days / new_ads_full. The weight joins the final weights, which are renormalised over the pillars that have data. saturation_steps: active ads -> saturation points. Off (enabled false) = no paid checks and the pillar does not count.",
+      "enabled": true,
+      "weight": 0.15,
+      "saturation_steps": [[5000, 60], [2000, 30]]
     },
     "final": {
       "weights": {

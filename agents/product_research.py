@@ -380,7 +380,7 @@ def _build_product(r: Dict[str, Any], copy: Optional[Dict[str, Any]]) -> Dict[st
 def _copy_prompt(candidates: List[Dict[str, Any]]) -> str:
     lines = []
     for i, r in enumerate(candidates, 1):
-        facts = [e["value"] for key in ("velocity", "trend") for e in r["pillars"][key].evidence]
+        facts = [e["value"] for key in ("velocity", "trend", "ads") for e in r["pillars"][key].evidence]
         lines.append(
             f"{i}. Source title: {json.dumps(r['title'][:200])}\n"
             f"   Category: {r.get('category') or 'general'}\n"

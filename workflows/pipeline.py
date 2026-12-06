@@ -94,12 +94,15 @@ def _score_lines(product: Dict[str, Any]) -> List[str]:
         lines.append(f"💰 Marja: satış ${retail:.2f} / maya ${landed:.2f} = {multiple}x ({note})")
     else:
         lines.append("💰 Marja: data yoxdur")
+    ads = pillars.get("ads") or {}
+    if ads.get("available") and ads.get("evidence"):
+        lines.append(f"📣 Reklam: {ads['evidence'][0].get('value')}")
     market = str(product.get("market_country") or "US").upper()
     if market != "US":  # Agent 1 scored for the user's market
         lines.append(f"🌍 Siqnal və qiymət: ABŞ · trend və çatdırılma: {market}")
 
-    # one link per kind of proof: ranking list, search trend, supplier
-    for key, pick in (("velocity", 0), ("trend", 0), ("margin", -1)):
+    # one link per kind of proof: ranking list, search trend, ads, supplier
+    for key, pick in (("velocity", 0), ("trend", 0), ("ads", 0), ("margin", -1)):
         evidence = (pillars.get(key) or {}).get("evidence") or []
         if evidence and evidence[pick].get("url"):
             lines.append(f"🔗 {evidence[pick].get('source', key)}: {evidence[pick]['url']}")

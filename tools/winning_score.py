@@ -38,7 +38,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from tools import (
-    brand_blocklist, economics_config, radar_common, radar_history, scoring_data, shopify_store_validator, source_1688,
+    brand_blocklist, economics_config, meta_ads_library, radar_common, radar_history, scoring_data,
+    shopify_store_validator, source_1688,
 )
 from tools.product_clusters import CatalogIndex
 from tools.unit_economics import net_profit_at
@@ -58,6 +59,8 @@ DEFAULTS: Dict[str, Any] = {
         # TikTok Shop's top list is read once a week (tools/tiktok_shop_tracker.py)
         "tiktok_stale_hours": 192,
         "tiktok_new_days": 60,       # launched this recently: a new product taking off
+        # a Meta discovery query comes round every ~8 days (tools/meta_ads_library.py)
+        "meta_stale_hours": 216,
     },
     "trend": {
         "enabled": True,
@@ -119,7 +122,19 @@ DEFAULTS: Dict[str, Any] = {
         # products that went viral years ago; None = the list in agents.product_research
         "known_saturated": None,
     },
-    "ads": {"enabled": False, "weight": 0.0},
+    "ads": {
+        "enabled": False,
+        "weight": 0.0,
+        # Meta Ad Library check of the keyword (tools/meta_ads_library.get_ad_checks), counted in
+        # the first ~30 ads of the search; full points at
+        "long_running_full": 10,     # ads active for 14+ days (someone keeps paying for them)
+        "advertisers_full": 10,      # different advertisers
+        "active_ads_full": 300,      # active ads in all (log scale)
+        "new_ads_full": 8,           # ads started in the last 7 days (still being scaled)
+        # saturation component from the active ads (all-words search): [(at least, points)], highest
+        # first; cat water fountain had 7,620, interactive dog toys 918, salt pepper grinder 118
+        "saturation_steps": [[5000, 60], [2000, 30]],
+    },
     "final": {
         "weights": {"velocity": 0.40, "trend": 0.25, "margin": 0.35},  # "ads" weight lives in the ads block
         "saturation_weight": 0.5,
@@ -350,6 +365,51 @@ def _tiktok_velocity(items: List[List[Dict[str, Any]]], now: datetime, cfg: Dict
     }
 
 
+def _meta_ad_velocity(items: List[List[Dict[str, Any]]], now: datetime, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Velocity of the products a cluster has in the Meta Ad Library discovery (``items`` =
+    observations per advertised product page): how many active ads (with their variations)
+    push it, how long the oldest has run, how many stores advertise it, and whether it was
+    advertised again in a later search. An advertiser keeps paying only for ads that sell.
+    """
+    window = timedelta(days=float(cfg["window_days"]))
+    series = [[r for r in _with_times(rows) if now - r["_at"] <= window] for rows in items]
+    series = [s for s in series if s]
+    if not series:
+        return None
+    latest_rows = [rows[-1] for rows in series]
+    ads = sum(max(int(r.get("views") or 1), 1) for r in latest_rows)
+    ages = [
+        (r["_at"] - started).total_seconds() / 86400
+        for r in latest_rows if (started := radar_common.parse_iso(r.get("posted_at")))
+    ]
+    oldest = max(ages, default=None)
+    stores = {r.get("origin") for r in latest_rows if r.get("origin")}
+    dates = {r["_at"].date() for rows in series for r in rows}
+    repeated = len(dates) >= 2 and (max(dates) - min(dates)).days >= 3
+
+    parts = {
+        "ads": 40 * _clip((ads - 1) / 9),                   # 10 active ads -> full
+        "longevity": 30 * _clip((oldest or 0) / 30),        # running for a month -> full
+        "stores": 15 * _clip((len(stores) - 1) / 2),
+        "persistence": 15.0 if repeated else 0.0,
+    }
+    facts = [f"Meta reklamı: {ads} aktiv reklam"]
+    if oldest is not None:
+        facts.append(f"ən köhnəsi {oldest:.0f} gündür aktiv")
+    if len(stores) > 1:
+        facts.append(f"{len(stores)} mağaza reklam verir")
+    if repeated:
+        facts.append(f"{len(dates)} axtarışda görünüb")
+    best = max(latest_rows, key=lambda r: int(r.get("views") or 0))
+    latest = max(latest_rows, key=lambda r: r["_at"])
+    return {
+        "score": sum(parts.values()), "parts": parts, "partial": not repeated, "latest_at": latest["_at"],
+        "stale_hours": float(cfg["meta_stale_hours"]),
+        "evidence": _ev("meta_ad", ", ".join(facts), best.get("url") or "", best.get("observed_at") or ""),
+    }
+
+
 def velocity_pillar(
     observations: List[Dict[str, Any]],
     scans_by_origin: Dict[str, List[tuple]],
@@ -359,24 +419,22 @@ def velocity_pillar(
 ) -> PillarResult:
     now = now or datetime.now(timezone.utc)
     amazon: Dict[tuple, List[Dict[str, Any]]] = {}
-    tiktok: Dict[str, List[Dict[str, Any]]] = {}
-    shopify: Dict[str, List[Dict[str, Any]]] = {}
+    by_source: Dict[str, Dict[str, List[Dict[str, Any]]]] = {"tiktok_shop": {}, "meta_ad": {}, "shopify": {}}
     for row in observations:
         if row["source"] == "amazon":
             amazon.setdefault((row["item_key"], row.get("origin") or ""), []).append(row)
-        elif row["source"] == "tiktok_shop":
-            tiktok.setdefault(row["item_key"], []).append(row)
-        else:
-            shopify.setdefault(row["item_key"], []).append(row)
+        elif row["source"] in by_source:
+            by_source[row["source"]].setdefault(row["item_key"], []).append(row)
 
     a_results = [
         r for (_, origin), rows in amazon.items()
         if (r := _amazon_velocity(rows, scans_by_origin.get(origin, []), now, cfg))
     ]
     a = max(a_results, key=lambda r: r["score"], default=None)
-    t = _tiktok_velocity(list(tiktok.values()), now, cfg)
-    s = _shopify_velocity(list(shopify.values()), published_recently, now, cfg)
-    sides = [x for x in (a, t, s) if x]
+    t = _tiktok_velocity(list(by_source["tiktok_shop"].values()), now, cfg)
+    m = _meta_ad_velocity(list(by_source["meta_ad"].values()), now, cfg)
+    s = _shopify_velocity(list(by_source["shopify"].values()), published_recently, now, cfg)
+    sides = [x for x in (a, t, m, s) if x]
     if not sides:
         return PillarResult()
 
@@ -397,25 +455,81 @@ def velocity_pillar(
     )
 
 
-# ──────────────────────────── B. AD LONGEVITY (NOT CONNECTED) ────────────────
+# ──────────────────────────── B. AD LONGEVITY ────────────────────────────────
 
-class AdSignalProvider:
+def _ads_score(long_running: int, advertisers: int, active: int, new: int, cfg: Dict[str, Any]) -> Dict[str, float]:
+    return {
+        "long_running": 35 * _clip(long_running / float(cfg["long_running_full"])),
+        "advertisers": 25 * _clip((advertisers - 1) / max(float(cfg["advertisers_full"]) - 1, 1)),
+        "volume": 20 * _clip(math.log10(max(active, 1)) / math.log10(max(float(cfg["active_ads_full"]), 10))),
+        "new": 20 * _clip(new / float(cfg["new_ads_full"])),
+    }
+
+
+def ads_pillar(
+    check: Optional[Dict[str, Any]],
+    observations: List[Dict[str, Any]],
+    cfg: Dict[str, Any],
+    now: Optional[datetime] = None,
+    long_running_days: float = 14,
+    new_days: float = 7,
+) -> PillarResult:
     """
-    Source of ad data. A real provider should return, per keyword: active ad count, median age
-    of the active ads in days, distinct advertisers, and whether ads stayed active >= 14 days.
+    Ads on Facebook and Instagram. ``check`` = the Meta Ad Library check of the keyword
+    (``meta_ads_library.get_ad_checks``): ads that run for weeks are ads that pay, several
+    advertisers mean a market, new ads mean it is still being scaled. Without a check the
+    cluster's own ``meta_ad`` observations (Meta discovery) stand in, as a partial result.
     """
+    now = now or datetime.now(timezone.utc)
+    if check is not None:
+        active, advertisers = int(check.get("active_ads") or 0), int(check.get("advertisers") or 0)
+        long_running, new = int(check.get("long_running") or 0), int(check.get("new_ads") or 0)
+        parts = _ads_score(long_running, advertisers, active, new, cfg) if active else {}
+        if active:
+            sampled = int(check.get("sampled") or 0)
+            facts = [f"{active:,} aktiv reklam (FB/IG)"]
+            if sampled:
+                facts.append(f"ilk {sampled} reklamda {advertisers} reklamçı, {long_running} reklam "
+                             f"{long_running_days:g}+ gündür, {new} reklam son {new_days:g} gündə başlayıb")
+            if check.get("oldest_days") is not None:
+                facts.append(f"ən uzunu {check['oldest_days']} gün")
+            text = ", ".join(facts)
+        else:
+            text = "Meta Ad Library-də bu açar sözlə aktiv reklam yoxdur"
+        return PillarResult(
+            score=round(sum(parts.values()), 1), available=True,
+            evidence=[_ev("meta_ads", text, check.get("url") or "", check.get("fetched_at") or "")],
+            details={"parts": {k: round(v, 1) for k, v in parts.items()}, "active_ads": active,
+                     "advertisers": advertisers, "long_running": long_running, "new_ads": new,
+                     "median_age_days": check.get("median_age_days"),
+                     "top_advertisers": check.get("top_advertisers") or []},
+        )
 
-    def fetch(self, keyword: str, country: str = "US") -> Optional[Dict[str, Any]]:
-        raise NotImplementedError
-
-
-class NullAdProvider(AdSignalProvider):
-    def fetch(self, keyword: str, country: str = "US") -> Optional[Dict[str, Any]]:
-        return None
-
-
-def ads_pillar() -> PillarResult:
-    return PillarResult(details={"note": "Reklam datası qoşulmayıb"})
+    latest = [
+        r for r in _latest_value(observations, "meta_ad", "observed_at").values()
+        if (at := radar_common.parse_iso(r["observed_at"])) and now - at <= timedelta(days=14)
+    ]
+    if not latest:
+        return PillarResult(details={"note": "Reklam yoxlanılmayıb"})
+    ages = {
+        r["item_key"]: (now - started).total_seconds() / 86400
+        for r in latest if (started := radar_common.parse_iso(r.get("posted_at")))
+    }
+    ads = {r["item_key"]: max(int(r.get("views") or 1), 1) for r in latest}
+    long_running = sum(n for key, n in ads.items() if ages.get(key, 0) >= long_running_days)
+    new = sum(n for key, n in ads.items() if key in ages and ages[key] <= new_days)
+    stores = {r.get("origin") for r in latest if r.get("origin")}
+    parts = _ads_score(long_running, len(stores), sum(ads.values()), new, cfg)
+    text = f"Meta kəşfində {sum(ads.values())} aktiv reklam, {len(stores)} mağaza"
+    if ages:
+        text += f", ən uzunu {max(ages.values()):.0f} gün"
+    best = max(latest, key=lambda r: int(r.get("views") or 0))
+    return PillarResult(
+        score=round(sum(parts.values()), 1), available=True, partial=True,
+        evidence=[_ev("meta_ad", text, best.get("url") or "", best.get("observed_at") or "")],
+        details={"parts": {k: round(v, 1) for k, v in parts.items()}, "active_ads": sum(ads.values()),
+                 "advertisers": len(stores), "long_running": long_running, "new_ads": new},
+    )
 
 
 # ──────────────────────────── C. DEMAND TREND ────────────────────────────────
@@ -544,11 +658,15 @@ def saturation_pillar(
     internal_users: Optional[int],
     known_saturated: bool,
     cfg: Dict[str, Any],
+    meta_ads: Optional[int] = None,
+    meta_ads_steps: Optional[List[List[int]]] = None,
 ) -> PillarResult:
     components = {
         "stores": _step(store_count, [(10, 90), (5, 60), (3, 30)]),
         "amazon_reviews": _step(amazon_reviews, [(25000, 90), (5000, 60), (500, 25)]),
         "internal_users": _step(internal_users, [(20, 60), (5, 30)]),
+        # many advertisers already fight over the product (Meta Ad Library check)
+        "meta_ads": _step(meta_ads, [tuple(s) for s in meta_ads_steps or []]) if meta_ads_steps else None,
     }
     present = [v for v in components.values() if v is not None]
     score = 0.6 * max(present) + 0.4 * statistics.mean(present) if present else 0.0
@@ -576,6 +694,8 @@ def saturation_pillar(
         facts.append(f"{store_count} izlənən mağaza satır")
     if amazon_reviews is not None:
         facts.append(f"Amazon {amazon_reviews} rəy")
+    if components.get("meta_ads"):
+        facts.append(f"Meta-da {meta_ads:,} aktiv reklam")
     if internal_users:
         facts.append(f"{internal_users} istifadəçiyə göstərilib")
     return PillarResult(
@@ -705,6 +825,7 @@ def evaluate_clusters(
     *,
     fetch_trends: bool = False,
     fetch_1688: bool = False,
+    fetch_ads: bool = False,
     now: Optional[datetime] = None,
     country: str = "US",
 ) -> Dict[str, Dict[str, Any]]:
@@ -717,8 +838,10 @@ def evaluate_clusters(
     prices stay those of the US radar (Amazon.com, USD).
 
     The margin comes first: the only cost source is a paid 1688 image search of the product photo
-    (never for items without a retail price or above the price cap). Google Trends is then fetched only for clusters that have a margin (when the
-    margin is required), so no money goes to candidates that cannot be offered anyway.
+    (never for items without a retail price or above the price cap). Google Trends and the Meta
+    Ad Library check (when the ads pillar is enabled) are then fetched side by side, only for
+    clusters that have a margin (when the margin is required), so no money goes to candidates
+    that cannot be offered anyway.
     ``unfetched`` lists the lookups that still have no answer and that a fetch could change.
     """
     cfg = load_scoring_config()
@@ -772,13 +895,26 @@ def evaluate_clusters(
         for cid, d in costs.items()
     }
 
-    # 2. demand trend: from the cache for all, fetched only where it can still matter
+    # 2. demand trend and ads: from the caches for all, fetched only where they can still matter
     trends = scoring_data.get_trends(list(queries.values()), trend_cfg, fetch=False)
     margin_first = bool(cfg["final"].get("require_margin", True))
     wanted = [queries[cid] for cid in costs if margins[cid].available or not margin_first]
+    ads_on = bool(cfg["ads"].get("enabled"))
+    check_cfg = meta_ads_library.check_config()
+    checks = meta_ads_library.get_ad_checks(list(queries.values()), fetch=False, cfg=check_cfg, now=now) if ads_on else {}
+    jobs: Dict[str, Callable[[], Dict[str, Dict[str, Any]]]] = {}
     if fetch_trends and wanted:
-        trends.update(scoring_data.get_trends(wanted, trend_cfg, fetch=True))
+        jobs["trends"] = lambda: scoring_data.get_trends(wanted, trend_cfg, fetch=True)
+    if ads_on and fetch_ads and wanted:
+        jobs["ads"] = lambda: meta_ads_library.get_ad_checks(wanted, fetch=True, cfg=check_cfg, now=now)
+    if jobs:
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futures = {name: pool.submit(job) for name, job in jobs.items()}
+            fetched = {name: future.result() for name, future in futures.items()}
+        trends.update(fetched.get("trends", {}))
+        checks.update(fetched.get("ads", {}))
     trend_unknown = set(scoring_data.missing_trends(wanted, trend_cfg))
+    ads_unknown = set(meta_ads_library.missing_ad_checks(wanted, check_cfg, now)) if ads_on else set()
 
     # 3. saturation and the result
     result: Dict[str, Dict[str, Any]] = {}
@@ -786,6 +922,7 @@ def evaluate_clusters(
         cid, obs, query = c["cluster_id"], c["observations"], queries[c["cluster_id"]]
         d = costs[cid]
         trend = trend_pillar(trends.get(query), query, trend_cfg)
+        check = checks.get(query.strip().lower())
         reviews = [r["reviews"] for r in _latest_value(obs, "amazon", "reviews").values()]
         first_seen = min((t for r in obs if (t := radar_common.parse_iso(r["observed_at"]))), default=None)
         own_stores = {r.get("origin") for r in obs if r["source"] == "shopify"}
@@ -802,6 +939,8 @@ def evaluate_clusters(
             internal_users=users.get(c["title"]),
             known_saturated=_is_saturated({"english_name": c["title"]}, saturated),
             cfg=cfg["saturation"],
+            meta_ads=(check or {}).get("active_ads"),
+            meta_ads_steps=cfg["ads"].get("saturation_steps"),
         )
 
         unfetched: List[str] = []
@@ -809,6 +948,8 @@ def evaluate_clusters(
             unfetched.append("1688")
         if query in trend_unknown:
             unfetched.append("trend")
+        if query.strip().lower() in ads_unknown:
+            unfetched.append("ads")
 
         image_rows = [r for r in obs if r.get("image")]  # oldest first
         url_rows = [r for r in obs if r.get("url")]
@@ -821,7 +962,7 @@ def evaluate_clusters(
             "market": market,
             "pillars": {
                 "velocity": velocity_pillar(obs, scans, recent[cid], cfg["velocity"], now),
-                "ads": ads_pillar(),
+                "ads": ads_pillar(check, obs, cfg["ads"], now, check_cfg["long_running_days"], check_cfg["new_days"]),
                 "trend": trend,
                 "margin": margins[cid],
                 "saturation": saturation,
@@ -938,7 +1079,7 @@ def score_clusters(
     cfg = load_scoring_config()
     brands = _blocked_brands(cfg)
     results = evaluate_clusters(
-        cluster_ids, fetch_trends=enrich, fetch_1688=enrich, now=now,
+        cluster_ids, fetch_trends=enrich, fetch_1688=enrich, fetch_ads=enrich, now=now,
         country=country,
     )
     for r in results.values():

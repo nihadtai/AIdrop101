@@ -19,7 +19,14 @@ candidate, but no product: their headline alone is too vague to name one.
 A category is searched at most once per ``ttl_hours``, ``queries_per_run`` queries in turn from
 ``meta.discovery.queries.<category>``; every query costs ``ads_per_query`` dataset items.
 
+``get_ad_checks(keywords, fetch=...)`` is the ad check of a scored candidate (the ads pillar of
+``tools.winning_score``): the Ad Library search of its keyword (all words, active ads, US)
+gives the number of active ads (the search's ``total``) and, from the first page of ads (about
+30, the actor's smallest unit), the advertisers, how many ads have run for ``long_running_days``
+and how many started in the last ``new_days``. Cached in ``ads_cache`` for ``ttl_hours``.
+
     python -m tools.meta_ads_library --discover kitchen [--max 30]
+    python -m tools.meta_ads_library --check "vegetable chopper" "slow feeder bowl"
 """
 
 from __future__ import annotations
@@ -28,11 +35,13 @@ import argparse
 import json
 import logging
 import re
+import statistics
 import sys
 import threading
 import urllib.parse
+from collections import Counter
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from tools import apify_adapter, radar_common, radar_history, shopify_store_validator
 from tools.radar_common import PoliteSession
@@ -65,11 +74,11 @@ def is_available() -> bool:
     return bool(discovery_config().get("enabled")) and bool(apify_adapter.get_token())
 
 
-def library_url(query: str, country: str = "US") -> str:
+def library_url(query: str, country: str = "US", search_type: str = "keyword_unordered") -> str:
     """Ad Library search of active ads, all ad types and media, by keyword."""
     params = {
         "active_status": "active", "ad_type": "all", "country": country, "q": query,
-        "search_type": "keyword_unordered", "media_type": "all",
+        "search_type": search_type, "media_type": "all",
     }
     return "https://www.facebook.com/ads/library/?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
 
@@ -316,9 +325,165 @@ def discover(
     }
 
 
+# ──────────────────────────── AD CHECK OF A CANDIDATE ────────────────────────
+
+CHECK_DEFAULTS: Dict[str, Any] = {
+    "enabled": True,
+    "actor": "curious_coder~facebook-ads-library-scraper",
+    "country": "US",
+    # all words anywhere in the ad: 85-95% of the ads were about the product in a test, while the
+    # exact phrase missed most of them (a radar query such as "vacuum insulated mug": 3 ads vs 129)
+    "search_type": "keyword_unordered",
+    # per-URL limit; the actor reads whole pages and passes it by up to 30 ads (10 -> about 30)
+    "ads_per_keyword": 10,
+    "batch_size": 10,
+    "ttl_hours": 72,
+    "long_running_days": 14,
+    "new_days": 7,
+    "start_usd": 0.00005,
+    "per_result_usd": 0.00075,
+    "timeout_s": 300,
+}
+
+
+def check_config() -> Dict[str, Any]:
+    return {**CHECK_DEFAULTS, **(radar_common.load_radar_config().get("meta", {}).get("check") or {})}
+
+
+def _check_key(keyword: str, cfg: Dict[str, Any]) -> str:
+    return f"{cfg['country']}:{cfg['search_type']}:{keyword.strip().lower()}"
+
+
+def _query_of(row: Dict[str, Any]) -> str:
+    """The keyword of the search a dataset row came from (its ``url`` is the input URL)."""
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(str(row.get("url") or "")).query).get("q") or [""]
+    return query[0].strip().lower()
+
+
+def summarise_ads(rows: List[Dict[str, Any]], now: datetime, cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Facts of one keyword search: ``rows`` = its dataset rows (the first page of its ads)."""
+    ads: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("is_active") is False:
+            continue
+        platforms = {str(p).lower() for p in row.get("publisher_platform") or []} & {"facebook", "instagram"}
+        if not platforms:
+            continue
+        ad_id = str(row.get("ad_archive_id") or row.get("ad_id") or len(ads))
+        ads[ad_id] = {**row, "_platforms": platforms}
+    ages = [
+        age for ad in ads.values()
+        if (age := _age_days(_iso_from_unix(ad.get("start_date")), now)) is not None
+    ]
+    pages = Counter(str((ad.get("snapshot") or {}).get("page_name") or ad.get("page_name") or "") for ad in ads.values())
+    pages.pop("", None)
+    domains = {
+        d for ad in ads.values()
+        if (d := shopify_store_validator.normalise_domain(str((ad.get("snapshot") or {}).get("link_url") or "")))
+    }
+    total = max((int(r.get("total") or 0) for r in rows if isinstance(r, dict)), default=0)
+    return {
+        "active_ads": max(total, len(ads)),
+        "sampled": len(ads),
+        "advertisers": len(pages),
+        "top_advertisers": [name for name, _ in pages.most_common(3)],
+        "long_running": sum(1 for a in ages if a >= float(cfg["long_running_days"])),
+        "new_ads": sum(1 for a in ages if a <= float(cfg["new_days"])),
+        "median_age_days": round(statistics.median(ages), 1) if ages else None,
+        "oldest_days": round(max(ages)) if ages else None,
+        "platforms": sorted({p for ad in ads.values() for p in ad["_platforms"]}),
+        "domains": sorted(domains)[:20],
+    }
+
+
+def _cached_checks(keywords: List[str], cfg: Dict[str, Any], now: datetime) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+    from tools.scoring_data import _cache_get  # lazy: scoring_data imports the clustering code
+
+    result: Dict[str, Dict[str, Any]] = {}
+    missing: List[str] = []
+    for kw in dict.fromkeys(k.strip().lower() for k in keywords if k and k.strip()):
+        hit = _cache_get("ads_cache", _check_key(kw, cfg))
+        age = _age_days(hit["fetched_at"], now) if hit else None
+        if age is not None and age * 24 <= float(cfg["ttl_hours"]):
+            result[kw] = {**hit["payload"], "fetched_at": hit["fetched_at"],
+                          "url": library_url(kw, cfg["country"], cfg["search_type"])}
+        else:
+            missing.append(kw)
+    return result, missing
+
+
+def missing_ad_checks(
+    keywords: List[str], cfg: Optional[Dict[str, Any]] = None, now: Optional[datetime] = None
+) -> List[str]:
+    """Keywords never checked (or whose check expired): a fetch could still change them."""
+    cfg = cfg or check_config()
+    if not cfg.get("enabled"):
+        return []
+    return _cached_checks(keywords, cfg, now or datetime.now(timezone.utc))[1]
+
+
+def _fetch_checks(batch: List[str], cfg: Dict[str, Any]) -> Tuple[Dict[str, List[Dict[str, Any]]], bool]:
+    """Dataset rows per keyword, and whether the run stopped at its item limit."""
+    per_kw = int(cfg["ads_per_keyword"])
+    count = (per_kw + 30) * len(batch)  # room for the page the actor reads past each URL's limit
+    rows = apify_adapter.run_actor(
+        cfg["actor"],
+        {"urls": [{"url": library_url(kw, cfg["country"], cfg["search_type"])} for kw in batch],
+         "count": count, "limitPerSource": per_kw, "scrapeAdDetails": False},
+        max_charge_usd=float(cfg["start_usd"]) + count * float(cfg["per_result_usd"]),
+        start_usd=float(cfg["start_usd"]),
+        per_result_usd=float(cfg["per_result_usd"]),
+        timeout_s=int(cfg["timeout_s"]),
+        purpose="meta_ads_check",
+    )
+    by_kw: Dict[str, List[Dict[str, Any]]] = {}
+    for row in rows:
+        if isinstance(row, dict):
+            by_kw.setdefault(_query_of(row), []).append(row)
+    return by_kw, len(rows) >= count
+
+
+def get_ad_checks(
+    keywords: List[str], *, fetch: bool, cfg: Optional[Dict[str, Any]] = None, now: Optional[datetime] = None
+) -> Dict[str, Dict[str, Any]]:
+    """
+    ``{keyword: summary + {"fetched_at", "url"}}`` for every keyword with a check (keywords in
+    lower case). With ``fetch`` the missing ones are searched (paid, ``meta_ads_check`` cap).
+    A keyword without ads is answered with ``active_ads`` 0, unless the run stopped at its item
+    limit before reaching it (then it stays missing). Raises nothing.
+    """
+    from tools.scoring_data import _cache_put
+
+    cfg = cfg or check_config()
+    now = now or datetime.now(timezone.utc)
+    if not cfg.get("enabled"):
+        return {}
+    result, missing = _cached_checks(keywords, cfg, now)
+    if not fetch or not missing:
+        return result
+    size = max(1, int(cfg["batch_size"]))
+    for start in range(0, len(missing), size):
+        batch = missing[start:start + size]
+        try:
+            by_kw, cut_short = _fetch_checks(batch, cfg)
+        except apify_adapter.ApifyError as err:
+            logger.warning(f"Meta ad check not fetched: {err}")
+            break
+        fetched_at = now.replace(microsecond=0).isoformat()
+        for kw in batch:
+            if kw not in by_kw and cut_short:
+                continue
+            summary = summarise_ads(by_kw.get(kw, []), now, cfg)
+            _cache_put("ads_cache", _check_key(kw, cfg), summary, fetched_at)
+            result[kw] = {**summary, "fetched_at": fetched_at, "url": library_url(kw, cfg["country"], cfg["search_type"])}
+    return result
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Meta Ad Library: FB/IG reklamlarından məhsul və mağaza kəşfi")
-    parser.add_argument("--discover", required=True, metavar="KATEQORİYA")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--discover", metavar="KATEQORİYA")
+    mode.add_argument("--check", nargs="+", metavar="AÇAR_SÖZ", help="namizədin reklam yoxlaması (keşdə yoxdursa ödənişli)")
     parser.add_argument("--max", type=int, help="hər sorğu üçün reklam sayı")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -330,6 +495,10 @@ def main(argv=None) -> int:
         load_dotenv(radar_common.PROJECT_ROOT / ".env")
     except ImportError:
         pass
+    if args.check:
+        checks = get_ad_checks(args.check, fetch=True)
+        print(json.dumps(checks, ensure_ascii=False, indent=1, default=str))
+        return 0 if checks else 1
     result = discover(args.discover, force=True, max_ads=args.max)
     print(json.dumps(result, ensure_ascii=False, indent=1, default=str))
     return 0 if result.get("ran") else 1
