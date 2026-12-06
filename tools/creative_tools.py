@@ -852,26 +852,23 @@ def generate_karaoke_ass_subtitles(
     broll_end_sec: float,
     output_ass_path: Path,
     language: str = "en",
+    tiktok_phrase_mode: bool = True,
+    offer_badge_text: str = "",
 ) -> Path:
     """
-    Generates millisecond-accurate Karaoke ASS captions driven by ElevenLabs /with-timestamps.
-    Each 3-word group highlights the exact spoken word in real time using `{\\kf}` sweep tags,
-    with zero emojis (`□` prevention) and crisp 9:16 TikTok/Reels safe zones.
+    Generates millisecond-accurate ASS captions driven by ElevenLabs /with-timestamps:
+      - `tiktok_phrase_mode=True` (Default, matches reference AI UGC ads): clean 2-5 word white bold
+        phrases with crisp black outline & soft drop shadow (`BorderStyle=1`), ZERO yellow karaoke bars
+        and ZERO top black boxes covering creator faces or products. Optionally renders a minimal CTA
+        offer pill only during Scene 3 outro (`broll_end_sec` -> `total_duration`).
+      - `tiktok_phrase_mode=False`: legacy word-by-word `{\\kf}` sweep karaoke.
     """
-    lang = (language or "en").strip().lower()
-    demo_badge = {
-        "en": "IN ACTION DEMO",
-        "az": "REAL MƏHSUL NÜMAYİŞİ",
-        "de": "LIVE PRODUKTTEST",
-        "fr": "DÉMO EN ACTION",
-    }.get(lang, "IN ACTION DEMO")
-
     if not words:
-        words = _fallback_even_word_timings(hook_text or "Official Studio Release", max(total_duration, 12.0))
+        words = _fallback_even_word_timings(hook_text or "Official Studio Release", max(total_duration, 10.0))
 
-    clean_hook = _clean_ass_text(hook_text)[:52]
-
-    ass_content = """[Script Info]
+    if not tiktok_phrase_mode:
+        clean_hook = _clean_ass_text(hook_text)[:52]
+        ass_content = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
 PlayResY: 1920
@@ -882,56 +879,103 @@ ScaledBorderAndShadow: yes
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: KaraokeCaption,Arial,68,&H0015E6FF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,6,3,2,70,70,400,1
 Style: TopHookBadge,Arial,44,&H00FFFFFF,&H00FFFFFF,&H00101010,&HC8000000,-1,0,0,0,100,100,0,0,3,16,0,8,60,60,120,1
-Style: SceneLabel,Arial,34,&H00E8F5FF,&H00FFFFFF,&H00101010,&HB4000000,-1,0,0,0,100,100,1,0,3,12,0,7,48,48,100,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    if clean_hook:
-        ass_content += (
-            f"Dialogue: 2,0:00:00.00,{_format_ass_time(hook_end_sec)},TopHookBadge,,0,0,0,,"
-            f"{clean_hook}\n"
-        )
-    ass_content += (
-        f"Dialogue: 2,{_format_ass_time(hook_end_sec)},{_format_ass_time(broll_end_sec)},SceneLabel,,0,0,0,,"
-        f"{demo_badge}\n"
-    )
-
-    chunk_size = 3
-    for idx in range(0, len(words), chunk_size):
-        grp = words[idx : idx + chunk_size]
-        if not grp:
-            continue
-        grp_start = float(grp[0]["start"])
-        grp_end = max(float(grp[-1]["end"]), grp_start + 0.15)
-        # Keep caption stream smooth by touching next chunk start when gap is tiny
-        if idx + chunk_size < len(words):
-            next_start = float(words[idx + chunk_size]["start"])
-            if 0.0 < next_start - grp_end <= 0.35:
-                grp_end = next_start
-
-        # Don't cover the bottom CTA button during the final End-Card once final phrase ends
-        karaoke_parts: List[str] = []
-        cursor = grp_start
-        for w in grp:
-            w_txt = _clean_ass_text(w.get("word", ""))
-            if not w_txt:
-                continue
-            w_st = max(cursor, float(w["start"]))
-            w_en = max(w_st + 0.08, float(w["end"]))
-            pre_gap_cs = max(0, int(round((w_st - cursor) * 100)))
-            word_cs = max(8, int(round((w_en - w_st) * 100)))
-            if pre_gap_cs > 0:
-                karaoke_parts.append(f"{{\\k{pre_gap_cs}}}")
-            karaoke_parts.append(f"{{\\kf{word_cs}}}{w_txt} ")
-            cursor = w_en
-
-        line_txt = "".join(karaoke_parts).strip()
-        if line_txt:
+        if clean_hook:
             ass_content += (
-                f"Dialogue: 3,{_format_ass_time(grp_start)},{_format_ass_time(grp_end)},KaraokeCaption,,0,0,0,,"
-                f"{line_txt}\n"
+                f"Dialogue: 2,0:00:00.00,{_format_ass_time(hook_end_sec)},TopHookBadge,,0,0,0,,"
+                f"{clean_hook}\n"
             )
+        chunk_size = 3
+        for idx in range(0, len(words), chunk_size):
+            grp = words[idx : idx + chunk_size]
+            if not grp:
+                continue
+            grp_start = float(grp[0]["start"])
+            grp_end = max(float(grp[-1]["end"]), grp_start + 0.15)
+            if idx + chunk_size < len(words):
+                next_start = float(words[idx + chunk_size]["start"])
+                if 0.0 < next_start - grp_end <= 0.35:
+                    grp_end = next_start
+            karaoke_parts: List[str] = []
+            cursor = grp_start
+            for w in grp:
+                w_txt = _clean_ass_text(w.get("word", ""))
+                if not w_txt:
+                    continue
+                w_st = max(cursor, float(w["start"]))
+                w_en = max(w_st + 0.08, float(w["end"]))
+                pre_gap_cs = max(0, int(round((w_st - cursor) * 100)))
+                word_cs = max(8, int(round((w_en - w_st) * 100)))
+                if pre_gap_cs > 0:
+                    karaoke_parts.append(f"{{\\k{pre_gap_cs}}}")
+                karaoke_parts.append(f"{{\\kf{word_cs}}}{w_txt} ")
+                cursor = w_en
+            line_txt = "".join(karaoke_parts).strip()
+            if line_txt:
+                ass_content += (
+                    f"Dialogue: 3,{_format_ass_time(grp_start)},{_format_ass_time(grp_end)},KaraokeCaption,,0,0,0,,"
+                    f"{line_txt}\n"
+                )
+        output_ass_path.write_text(ass_content, encoding="utf-8")
+        return output_ass_path
+
+    # Reference-grade TikTok clean phrase captions (white bold text, crisp dark outline, zero yellow sweep)
+    ass_content = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: TikTokPhrase,Arial,54,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,84,84,330,1
+Style: MinimalOfferPill,Arial,34,&H00FFFFFF,&H00FFFFFF,&H00101010,&HB8000000,-1,0,0,0,100,100,1,0,3,14,0,2,80,80,175,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    # Group words dynamically into natural 2-4 word phrases (break on punctuation or >0.35s breath pause)
+    phrases: List[List[Dict[str, Any]]] = []
+    cur: List[Dict[str, Any]] = []
+    for w in words:
+        w_txt = _clean_ass_text(w.get("word", ""))
+        if not w_txt:
+            continue
+        item = {"word": w_txt, "start": float(w["start"]), "end": float(w["end"])}
+        if cur:
+            gap = item["start"] - cur[-1]["end"]
+            prev_ends_punct = bool(re.search(r"[.!?,;:…]$", cur[-1]["word"]))
+            if len(cur) >= 4 or (len(cur) >= 2 and (gap > 0.35 or prev_ends_punct)):
+                phrases.append(cur)
+                cur = []
+        cur.append(item)
+    if cur:
+        phrases.append(cur)
+
+    for p_idx, grp in enumerate(phrases):
+        grp_start = float(grp[0]["start"])
+        grp_end = max(float(grp[-1]["end"]), grp_start + 0.18)
+        if p_idx + 1 < len(phrases):
+            next_start = float(phrases[p_idx + 1][0]["start"])
+            if 0.0 < next_start - grp_end <= 0.30:
+                grp_end = next_start
+        phrase_str = " ".join(w["word"] for w in grp).strip()
+        if phrase_str:
+            ass_content += (
+                f"Dialogue: 3,{_format_ass_time(grp_start)},{_format_ass_time(grp_end)},TikTokPhrase,,0,0,0,,"
+                f"{phrase_str}\n"
+            )
+
+    clean_offer = _clean_ass_text(offer_badge_text)[:54]
+    if clean_offer and total_duration > broll_end_sec + 0.4:
+        ass_content += (
+            f"Dialogue: 2,{_format_ass_time(broll_end_sec)},{_format_ass_time(total_duration - 0.1)},MinimalOfferPill,,0,0,0,,"
+            f"{clean_offer}\n"
+        )
 
     output_ass_path.write_text(ass_content, encoding="utf-8")
     return output_ass_path
@@ -1082,6 +1126,19 @@ def validate_rendered_ad(video_path: str, expected_audio_dur: Optional[float] = 
     }
 
 
+def _has_audio_stream(file_path: Path) -> bool:
+    """Return True if the media file contains a valid audio stream."""
+    try:
+        exe = get_ffmpeg_binary()
+        probe = subprocess.run(
+            [exe, "-i", str(file_path)],
+            capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=15,
+        )
+        return "audio:" in (probe.stderr or "").lower()
+    except Exception:
+        return False
+
+
 def render_ugc_commercial_ad(
     product_image_url: str,
     avatar_image_url: str,
@@ -1101,17 +1158,18 @@ def render_ugc_commercial_ad(
     product_gallery_urls: Optional[List[str]] = None,
     cta_png_path: Optional[str] = None,
     language: str = "en",
+    cta_avatar_video_path: Optional[str] = None,
+    offer_badge_text: Optional[str] = None,
 ) -> str:
     """
-    Production 3-Scene Sequential Storyboard Composer (Clean Voice-Only, NO BGM/SFX):
+    Reference-Grade 3-Scene Organic AI UGC Storyboard Composer:
       - Exact audio-driven scene boundaries (never slices mid-sentence!)
-      - Scene 1 (Hook): Full-screen 1080x1920 real lip-synced AI UGC creator + clean corner product preview
-      - Scene 2 (Demo/B-Roll): Pure 1080x1920 full-screen product B-Roll (ZERO 30% dark bars & ZERO product-blocking PiP)
-      - Scene 3 (Offer CTA): Crisp Playwright HTML->PNG Branded End-Card with subtle zoom motion
+      - Scene 1 (Hook): Pure full-screen 1080x1920 lip-synced creator holding product (ZERO 230x230 sticker box)
+      - Scene 2 (POV / Action B-Roll): Full-screen 1080x1920 cohesive UGC B-Roll with gentle -22 dB foley mix when present
+      - Scene 3 (Live Creator Outro): Live lip-synced creator recommendation (`cta_avatar_video_path`) + minimal TikTok offer pill (falls back to `cta_png_path` only if unavailable)
       - Transitions: smooth 0.25s `xfade` cross-dissolves
-      - Captions: Millisecond-exact Karaoke ASS captions (zero emojis)
-      - Audio Mastering: `loudnorm=I=-14:TP=-1.5:LRA=11`
-      - Runs Post-Render FFmpeg QA Gate (`validate_rendered_ad`) with 1x automatic re-render retry and guaranteed temp cleanup.
+      - Captions: Clean 2-5 word white TikTok-style phrases (zero yellow karaoke bar / top black box)
+      - Audio Mastering: `loudnorm=I=-14:TP=-1.5:LRA=11` + Post-Render FFmpeg QA Gate
     """
     ffmpeg_bin = get_ffmpeg_binary()
     if not output_filename:
@@ -1130,7 +1188,6 @@ def render_ugc_commercial_ad(
     measured_audio_dur = get_audio_duration(voiceover_path)
     audio_dur = measured_audio_dur if measured_audio_dur > 2.0 else 10.0
     xfade_d = 0.25
-    # Exact segment durations locked to spoken audio (no artificial inflation that drifts subtitles)
     if scene1_dur and scene2_dur and scene3_dur and scene1_dur > 0 and scene2_dur > 0 and scene3_dur > 0:
         s1 = max(float(scene1_dur), 1.5)
         s2 = max(float(scene2_dur), 2.5)
@@ -1140,7 +1197,6 @@ def render_ugc_commercial_ad(
         s3 = max(float(scene3_dur or 3.5), 2.2)
         s2 = max(float(scene2_dur or (audio_dur - s1 - s3)), 3.0)
 
-    # Compensate video lengths for 2 xfade overlaps (2 * 0.25s = 0.50s) so video ends cleanly with audio
     v_s1 = s1 + xfade_d
     v_s2 = s2 + xfade_d
     v_s3 = s3 + 0.35
@@ -1153,25 +1209,20 @@ def render_ugc_commercial_ad(
         prod_img_path = DOWNLOADS_DIR / f"tmp_prod_{uid}.jpg"
         temp_files.append(prod_img_path)
         _download_or_svg_image(product_image_url, prod_img_path, label=product_name)
-
         cta_card_path = Path(cta_png_path) if (cta_png_path and Path(cta_png_path).exists()) else prod_img_path
 
-        # 1. Scene 1 (Hook): Real moving lip-sync video + subtle product preview badge in lower-right
+        # 1. Scene 1 (Hook): Pure full-screen 1080x1920 creator holding product (NO 230x230 sticker box)
         scene1_path = DOWNLOADS_DIR / f"scene1_hook_{uid}.mp4"
         temp_files.append(scene1_path)
         vf_s1 = (
             "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
-            "eq=contrast=1.03:saturation=1.05,fps=25,setsar=1[ugc_full];"
-            "[1:v]scale=230:230:force_original_aspect_ratio=increase,crop=230:230,"
-            "drawbox=x=0:y=0:w=230:h=230:color=0xffffff@0.85:t=4[prod_mini];"
-            "[ugc_full][prod_mini]overlay=x=W-w-44:y=H-h-540:shortest=1[outv]"
+            "eq=contrast=1.03:saturation=1.04,fps=25,setsar=1[outv]"
         )
         hook_clip_dur = get_video_duration(str(ugc_avatar_video_path))
         s1_cmd = [
             ffmpeg_bin, "-y",
             *(["-stream_loop", "-1"] if (hook_clip_dur > 0 and hook_clip_dur + 0.1 < v_s1) else []),
             "-i", str(ugc_avatar_video_path),
-            "-loop", "1", "-i", str(prod_img_path),
             "-filter_complex", vf_s1,
             "-map", "[outv]",
             "-t", f"{v_s1:.3f}",
@@ -1184,7 +1235,6 @@ def render_ugc_commercial_ad(
             s1_loop_cmd = [
                 ffmpeg_bin, "-y",
                 "-stream_loop", "-1", "-i", str(ugc_avatar_video_path),
-                "-loop", "1", "-i", str(prod_img_path),
                 "-filter_complex", vf_s1,
                 "-map", "[outv]",
                 "-t", f"{v_s1:.3f}",
@@ -1193,85 +1243,105 @@ def render_ugc_commercial_ad(
             ]
             _run_ffmpeg(s1_loop_cmd, step="scene1_hook_loop", output_path=scene1_path, timeout=65, retries=1)
 
-        # 2. Scene 2 (Clean Full-Screen Product B-Roll — ZERO dark bars & ZERO blocking PiP!)
+        # 2. Scene 2 (Full-Screen Cohesive UGC B-Roll + Ambient/Foley Track Preservation when available)
         scene2_path = DOWNLOADS_DIR / f"scene2_broll_{uid}.mp4"
         temp_files.append(scene2_path)
         valid_broll_clips = [p for p in (broll_clip_paths or ([raw_broll_video_path] if raw_broll_video_path else [])) if p and Path(p).exists()]
+        broll_audio_included = False
 
         if len(valid_broll_clips) >= 3:
+            selected_clips = valid_broll_clips[:3]
+            all_have_audio = all(_has_audio_stream(Path(p)) for p in selected_clips)
             cut_d = (v_s2 / 3.0) + 0.16
             off1 = max(cut_d - 0.22, 0.8)
             off2 = max(cut_d * 2.0 - 0.44, off1 + 0.8)
             vf_s2 = (
-                "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=contrast=1.05:saturation=1.08,fps=25,setsar=1[b0];"
-                "[1:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=contrast=1.05:saturation=1.08,fps=25,setsar=1[b1];"
-                "[2:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=contrast=1.05:saturation=1.08,fps=25,setsar=1[b2];"
+                "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=contrast=1.04:saturation=1.06,fps=25,setsar=1[b0];"
+                "[1:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=contrast=1.04:saturation=1.06,fps=25,setsar=1[b1];"
+                "[2:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=contrast=1.04:saturation=1.06,fps=25,setsar=1[b2];"
                 f"[b0][b1]xfade=transition=slideleft:duration=0.22:offset={off1:.3f}[b01];"
                 f"[b01][b2]xfade=transition=fade:duration=0.22:offset={off2:.3f}[outv]"
             )
-            _run_ffmpeg(
-                [
-                    ffmpeg_bin, "-y",
-                    "-stream_loop", "-1", "-t", f"{cut_d:.3f}", "-i", str(valid_broll_clips[0]),
-                    "-stream_loop", "-1", "-t", f"{cut_d:.3f}", "-i", str(valid_broll_clips[1]),
-                    "-stream_loop", "-1", "-t", f"{cut_d:.3f}", "-i", str(valid_broll_clips[2]),
-                    "-filter_complex", vf_s2,
-                    "-map", "[outv]",
-                    "-t", f"{v_s2:.3f}",
-                    "-r", "25", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "20",
-                    "-an", str(scene2_path),
-                ],
-                step="scene2_broll_3clip",
-                output_path=scene2_path,
-                timeout=110,
-                retries=1,
-            )
+            if all_have_audio:
+                vf_s2 += (
+                    ";[0:a]aresample=44100,aformat=channel_layouts=stereo[a0];"
+                    "[1:a]aresample=44100,aformat=channel_layouts=stereo[a1];"
+                    "[2:a]aresample=44100,aformat=channel_layouts=stereo[a2];"
+                    "[a0][a1]acrossfade=d=0.22[a01];[a01][a2]acrossfade=d=0.22[outa]"
+                )
+            cmd_s2 = [
+                ffmpeg_bin, "-y",
+                "-stream_loop", "-1", "-t", f"{cut_d:.3f}", "-i", str(selected_clips[0]),
+                "-stream_loop", "-1", "-t", f"{cut_d:.3f}", "-i", str(selected_clips[1]),
+                "-stream_loop", "-1", "-t", f"{cut_d:.3f}", "-i", str(selected_clips[2]),
+                "-filter_complex", vf_s2,
+                "-map", "[outv]",
+                *(["-map", "[outa]", "-c:a", "aac", "-b:a", "128k"] if all_have_audio else ["-an"]),
+                "-t", f"{v_s2:.3f}",
+                "-r", "25", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "20",
+                str(scene2_path),
+            ]
+            _run_ffmpeg(cmd_s2, step="scene2_broll_3clip", output_path=scene2_path, timeout=110, retries=1)
+            broll_audio_included = all_have_audio and _has_audio_stream(scene2_path)
         elif len(valid_broll_clips) >= 2:
+            selected_clips = valid_broll_clips[:2]
+            all_have_audio = all(_has_audio_stream(Path(p)) for p in selected_clips)
             half_d = (v_s2 / 2.0) + 0.15
             vf_s2 = (
-                "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=contrast=1.05:saturation=1.08,fps=25,setsar=1[b0];"
-                "[1:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=contrast=1.05:saturation=1.08,fps=25,setsar=1[b1];"
+                "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=contrast=1.04:saturation=1.06,fps=25,setsar=1[b0];"
+                "[1:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=contrast=1.04:saturation=1.06,fps=25,setsar=1[b1];"
                 f"[b0][b1]xfade=transition=slideleft:duration=0.25:offset={max(half_d - 0.25, 0.8):.3f}[outv]"
             )
+            if all_have_audio:
+                vf_s2 += (
+                    ";[0:a]aresample=44100,aformat=channel_layouts=stereo[a0];"
+                    "[1:a]aresample=44100,aformat=channel_layouts=stereo[a1];"
+                    "[a0][a1]acrossfade=d=0.25[outa]"
+                )
             _run_ffmpeg(
                 [
                     ffmpeg_bin, "-y",
-                    "-stream_loop", "-1", "-t", f"{half_d:.3f}", "-i", str(valid_broll_clips[0]),
-                    "-stream_loop", "-1", "-t", f"{half_d:.3f}", "-i", str(valid_broll_clips[1]),
+                    "-stream_loop", "-1", "-t", f"{half_d:.3f}", "-i", str(selected_clips[0]),
+                    "-stream_loop", "-1", "-t", f"{half_d:.3f}", "-i", str(selected_clips[1]),
                     "-filter_complex", vf_s2,
                     "-map", "[outv]",
+                    *(["-map", "[outa]", "-c:a", "aac", "-b:a", "128k"] if all_have_audio else ["-an"]),
                     "-t", f"{v_s2:.3f}",
                     "-r", "25", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "20",
-                    "-an", str(scene2_path),
+                    str(scene2_path),
                 ],
                 step="scene2_broll_2clip",
                 output_path=scene2_path,
                 timeout=90,
                 retries=1,
             )
+            broll_audio_included = all_have_audio and _has_audio_stream(scene2_path)
         elif len(valid_broll_clips) == 1:
+            clip0 = valid_broll_clips[0]
+            has_a = _has_audio_stream(Path(clip0))
             vf_s2 = (
                 "[0:v]crop=in_w*0.92:in_h*0.90:in_w*0.04:in_h*0.05,"
                 "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
-                "eq=contrast=1.05:saturation=1.08,fps=25,setsar=1[outv]"
+                "eq=contrast=1.04:saturation=1.06,fps=25,setsar=1[outv]"
             )
             _run_ffmpeg(
                 [
                     ffmpeg_bin, "-y",
-                    "-stream_loop", "-1", "-i", str(valid_broll_clips[0]),
+                    "-stream_loop", "-1", "-i", str(clip0),
                     "-filter_complex", vf_s2,
                     "-map", "[outv]",
+                    *(["-map", "0:a", "-c:a", "aac", "-b:a", "128k"] if has_a else ["-an"]),
                     "-t", f"{v_s2:.3f}",
                     "-r", "25", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "20",
-                    "-an", str(scene2_path),
+                    str(scene2_path),
                 ],
                 step="scene2_broll_1clip",
                 output_path=scene2_path,
                 timeout=90,
                 retries=1,
             )
+            broll_audio_included = has_a and _has_audio_stream(scene2_path)
         else:
-            # Studio Multi-Angle Ken-Burns ONLY when user explicitly selected studio_only mode
             gal_urls = [u for u in (product_gallery_urls or []) if u and str(u).startswith("http")]
             if not gal_urls:
                 gal_urls = [product_image_url]
@@ -1308,36 +1378,59 @@ def render_ugc_commercial_ad(
                 retries=1,
             )
 
-        # 3. Scene 3 (Playwright Branded CTA End-Card with smooth zoom-in)
+        # 3. Scene 3 (Live Creator Outro when cta_avatar_video_path available; fallback to CTA End-Card)
         scene3_path = DOWNLOADS_DIR / f"scene3_cta_{uid}.mp4"
         temp_files.append(scene3_path)
-        vf_s3 = (
-            "[0:v]scale=1160:2060:force_original_aspect_ratio=increase,crop=1080:1920,"
-            "zoompan=z='min(zoom+0.0012,1.06)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=25,"
-            "setsar=1[outv]"
-        )
-        _run_ffmpeg(
-            [
-                ffmpeg_bin, "-y",
-                "-loop", "1", "-i", str(cta_card_path),
-                "-filter_complex", vf_s3,
-                "-map", "[outv]",
-                "-t", f"{v_s3:.3f}",
-                "-r", "25", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "20",
-                "-an", str(scene3_path),
-            ],
-            step="scene3_cta_endcard",
-            output_path=scene3_path,
-            timeout=65,
-            retries=1,
-        )
+        has_live_cta = bool(cta_avatar_video_path and Path(cta_avatar_video_path).exists())
+        if has_live_cta:
+            cta_clip_dur = get_video_duration(str(cta_avatar_video_path))
+            vf_s3_live = (
+                "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+                "eq=contrast=1.03:saturation=1.04,fps=25,setsar=1[outv]"
+            )
+            _run_ffmpeg(
+                [
+                    ffmpeg_bin, "-y",
+                    *(["-stream_loop", "-1"] if (cta_clip_dur > 0 and cta_clip_dur + 0.1 < v_s3) else []),
+                    "-i", str(cta_avatar_video_path),
+                    "-filter_complex", vf_s3_live,
+                    "-map", "[outv]",
+                    "-t", f"{v_s3:.3f}",
+                    "-r", "25", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "20",
+                    "-an", str(scene3_path),
+                ],
+                step="scene3_live_outro",
+                output_path=scene3_path,
+                timeout=65,
+                retries=1,
+            )
+        else:
+            vf_s3 = (
+                "[0:v]scale=1160:2060:force_original_aspect_ratio=increase,crop=1080:1920,"
+                "zoompan=z='min(zoom+0.0012,1.06)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=25,"
+                "setsar=1[outv]"
+            )
+            _run_ffmpeg(
+                [
+                    ffmpeg_bin, "-y",
+                    "-loop", "1", "-i", str(cta_card_path),
+                    "-filter_complex", vf_s3,
+                    "-map", "[outv]",
+                    "-t", f"{v_s3:.3f}",
+                    "-r", "25", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "20",
+                    "-an", str(scene3_path),
+                ],
+                step="scene3_cta_endcard",
+                output_path=scene3_path,
+                timeout=65,
+                retries=1,
+            )
 
-        # Verify all 3 scenes exist before master render
         for sc_name, sc_p in [("scene1", scene1_path), ("scene2", scene2_path), ("scene3", scene3_path)]:
             if not sc_p.exists() or sc_p.stat().st_size < 5000:
                 raise RuntimeError(f"Master render ləğv edildi: {sc_name} faylı hazır deyil.")
 
-        # 4. Generate millisecond-exact Karaoke ASS subtitles (locked to exact s1, s1+s2 boundaries)
+        # 4. Generate clean TikTok-style 2-5 word phrase subtitles (+ optional Scene 3 offer pill)
         ass_path = DOWNLOADS_DIR / f"subs_{uid}.ass"
         temp_files.append(ass_path)
         generate_karaoke_ass_subtitles(
@@ -1348,17 +1441,29 @@ def render_ugc_commercial_ad(
             broll_end_sec=s1 + s2,
             output_ass_path=ass_path,
             language=language,
+            tiktok_phrase_mode=True,
+            offer_badge_text=(offer_badge_text or ""),
         )
         ass_escaped = str(ass_path).replace("\\", "/").replace(":", "\\:")
 
-        # 5. Master Final Render with automatic 1x re-render retry on FFmpeg or QA failure
+        # 5. Master Final Render with gentle -22 dB B-Roll ambient/foley mix + 1x automatic QA retry
         offset_12 = max(v_s1 - xfade_d, 1.0)
         offset_23 = max(offset_12 + v_s2 - xfade_d, offset_12 + 2.0)
+        delay_ms = int(round(offset_12 * 1000))
+        if broll_audio_included:
+            audio_filter = (
+                f"[3:a]aresample=44100,aformat=channel_layouts=stereo,loudnorm=I=-14:TP=-1.5:LRA=11[voice];"
+                f"[1:a]aresample=44100,aformat=channel_layouts=stereo,adelay={delay_ms}|{delay_ms},volume=0.08[foley];"
+                f"[voice][foley]amix=inputs=2:duration=first:normalize=0[outa]"
+            )
+        else:
+            audio_filter = "[3:a]loudnorm=I=-14:TP=-1.5:LRA=11[outa]"
+
         filter_master = (
             f"[0:v][1:v]xfade=transition=fade:duration={xfade_d:.2f}:offset={offset_12:.3f}[v12];"
             f"[v12][2:v]xfade=transition=fade:duration={xfade_d:.2f}:offset={offset_23:.3f}[vraw];"
             f"[vraw]ass='{ass_escaped}'[outv];"
-            f"[3:a]loudnorm=I=-14:TP=-1.5:LRA=11[outa]"
+            f"{audio_filter}"
         )
 
         render_profiles = [("fast", "19"), ("medium", "21")]
@@ -1408,11 +1513,13 @@ def render_ugc_commercial_ad(
 
         return json.dumps({
             "status": "success",
-            "mode": "three_scene_hybrid_master",
+            "mode": "reference_ugc_live_outro" if has_live_cta else "three_scene_hybrid_master",
             "video_path": str(final_output_path),
             "filename": output_filename,
             "duration": qa["duration"],
             "web_url": f"/ad_video/{output_filename}",
+            "foley_mixed": broll_audio_included,
+            "live_cta_outro": has_live_cta,
             "qa_gate": qa,
         })
     finally:

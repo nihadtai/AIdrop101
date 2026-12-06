@@ -376,6 +376,14 @@
     "try_best_selling_rank": false,
     "_dropship_comment": "Stores that sell sourced (non-brand) products. A cluster seen only in other tracked stores comes from brand shops and is not offered; their prices still count. Best-selling order is read for these stores even when try_best_selling_rank is false. A store listed here must also be in its category list, which decides what is scanned.",
     "dropship_stores": [],
+    "_discovery_comment": "Dropship stores found automatically: advertiser domains of the Meta Ad Library search (meta.discovery) that pass tools/shopify_store_validator.check_store are kept in data/radar/discovered_stores.json, scanned with their category and treated as dropship stores. Each is checked again every revalidate_days and dropped when it fails or no ad of it was seen for drop_after_days_without_ads.",
+    "discovery": {
+      "enabled": true,
+      "max_discovered_per_category": 15,
+      "max_checks_per_run": 20,
+      "revalidate_days": 30,
+      "drop_after_days_without_ads": 30
+    },
     "new_product_days": 7,
     "price_sweet_spot": [
       20,
@@ -398,12 +406,17 @@
     ]
   },
   "apify": {
-    "_comment": "Apify FREE plan: $5 per billing cycle. A run starts only if the account's real usage (GET /v2/users/me/limits) + the run's cap stays under min(monthly_budget_usd, account limit) - reserve_usd. purpose_caps limit each use per cycle; movers is 0 while Movers is off (raise it when you enable Movers). Prices: scripts/apify_price_check.py.",
-    "monthly_budget_usd": 5.0,
-    "reserve_usd": 0.5,
+    "_comment": "Apify STARTER plan: the account limit is $19 per billing cycle. A run starts only if the account's real usage (GET /v2/users/me/limits) + the run's cap stays under min(monthly_budget_usd, account limit) - reserve_usd. purpose_caps limit each use per cycle; a source whose cap is spent waits for the next cycle while the others go on. movers is 0 while Movers is off. Prices: scripts/apify_price_check.py.",
+    "monthly_budget_usd": 19.0,
+    "reserve_usd": 1.0,
     "purpose_caps": {
-      "1688": 3.0,
-      "trends": 1.5,
+      "1688": 4.0,
+      "trends": 2.0,
+      "meta_ads_discovery": 3.0,
+      "meta_ads_check": 1.5,
+      "tiktok_shop": 2.0,
+      "tiktok_hashtag": 3.0,
+      "instagram_hashtag": 1.5,
       "movers": 0.0
     },
     "movers": {
@@ -413,6 +426,83 @@
       "ttl_hours": 24,
       "start_usd": 0.001,
       "per_result_usd": 0.001
+    }
+  },
+  "meta": {
+    "_comment": "Meta Ad Library (Facebook + Instagram active ads) via Apify curious_coder/facebook-ads-library-scraper ($0.75 per 1000 ads + $0.00005 a run). discovery: once per ttl_hours per category, queries_per_run queries in turn, ads_per_query ads each; products from ads landing on a Shopify /products/ page, advertiser domains offered to the dropship store validator.",
+    "discovery": {
+      "enabled": true,
+      "actor": "curious_coder~facebook-ads-library-scraper",
+      "country": "US",
+      "ads_per_query": 30,
+      "queries_per_run": 2,
+      "ttl_hours": 96,
+      "retry_after_hours": 12,
+      "start_usd": 5e-05,
+      "per_result_usd": 0.00075,
+      "timeout_s": 300,
+      "queries": {
+        "electronics": [
+          "phone gadget free shipping",
+          "viral tech gadget",
+          "smart gadget 50% off",
+          "tiktok made me buy it gadget"
+        ],
+        "home": [
+          "home gadget free shipping",
+          "viral cleaning gadget",
+          "home organizer 50% off",
+          "tiktok made me buy it home"
+        ],
+        "beauty": [
+          "beauty tool free shipping",
+          "viral skincare device",
+          "hair tool 50% off",
+          "tiktok made me buy it beauty"
+        ],
+        "fashion": [
+          "jewelry gift free shipping",
+          "viral necklace",
+          "women bag 50% off",
+          "tiktok made me buy it fashion"
+        ],
+        "kitchen": [
+          "kitchen gadget free shipping",
+          "viral kitchen gadget",
+          "kitchen tool 50% off",
+          "tiktok made me buy it kitchen"
+        ],
+        "fitness": [
+          "fitness gadget free shipping",
+          "viral workout equipment",
+          "massage gun 50% off",
+          "tiktok made me buy it fitness"
+        ],
+        "kids": [
+          "kids toy free shipping",
+          "viral educational toy",
+          "baby product 50% off",
+          "tiktok made me buy it toy"
+        ],
+        "pet": [
+          "dog toy free shipping",
+          "viral cat toy",
+          "pet gadget 50% off",
+          "tiktok made me buy it pet"
+        ],
+        "automotive": [
+          "car gadget free shipping",
+          "viral car accessory",
+          "car cleaning 50% off",
+          "tiktok made me buy it car"
+        ],
+        "outdoor": [
+          "camping gadget free shipping",
+          "viral outdoor gadget",
+          "travel gadget 50% off",
+          "tiktok made me buy it travel"
+        ]
+      }
     }
   },
   "scoring": {
@@ -444,7 +534,7 @@
       "_comment": "Landed cost (3PL agent fee, China freight, YunExpress line, duty) comes from config/economics.json, shared with Agent 2."
     },
     "saturation": {
-      "block_score": 85,
+      "block_score": 80,
       "block_min_stores": 10,
       "_known_saturated_comment": "Products that went viral in 2020-2023. A candidate is dropped when its title has every word of one phrase.",
       "known_saturated": [
@@ -466,30 +556,12 @@
       },
       "saturation_weight": 0.5,
       "stale_confidence_factor": 0.5,
-      "_comment": "Agent 1 offers a product only with a margin, score >= min_score and data coverage >= min_confidence. It completes the data of enrich_batch candidates at a time, at most enrich_max per run.",
+      "_comment": "Agent 1 offers a product only with a margin, score >= min_score. It completes the data of enrich_batch candidates at a time, at most enrich_max per run.",
       "min_score": 30,
-      "min_confidence": 0.65,
       "require_margin": true,
       "enrich_batch": 3,
       "enrich_max": 9,
-      "_brands_comment": "A title that contains a brand (exclude_brands, amazon.exclude_brands and the terms marked with 'Brenddir' in data/radar/brand_blocklist.json), an unsellable term (exclude_terms; exclude_terms_by_category for one category) or a ® / ™ sign is never offered. Words match whole, case-insensitive. Beauty keeps tools and devices only (a title with a keep_terms_by_category word, such as a foundation brush, stays): cosmetics need brand trust and a safety file.",
-      "exclude_brands": [
-        "echo dot", "echo show", "echo pop", "fire tv", "fire hd", "blink", "ring doorbell", "jbl",
-        "anker", "soundcore", "roku", "beats", "logitech", "sandisk", "tp-link", "kasa", "airtag",
-        "google nest", "amazon fire", "amazon smart", "amazon echo", "ring battery doorbell",
-        "ring video doorbell", "ring indoor cam", "ring stick up cam", "ring floodlight",
-        "ring spotlight", "google pixel", "oura", "shokz", "kodak", "fujifilm", "instax",
-        "insignia", "life360", "hatch restore", "levoit", "dreo", "bee frontier", "hydrojug", "our place",
-        "sodastream", "nutribullet", "crock-pot", "frost buddy", "medicube", "anua", "laneige",
-        "la roche-posay", "e.l.f.", "lancôme", "lancome", "estée lauder", "estee lauder",
-        "erborian", "covergirl", "victoria's secret", "burt's bees", "vaseline", "pantene", "eos",
-        "chapstick", "tree hut", "mighty patch", "hero cosmetics", "starface", "celimax",
-        "haruharu", "illiyoon", "klairs", "ogee", "manucurist", "clean skin club", "byoma",
-        "biodance", "sol de janeiro", "ole henriksen", "revolution", "dr. squatch", "kitsch",
-        "hanes", "carhartt", "beckham hotel collection", "bonnie plants", "bugmd", "band-aid",
-        "dr. elsey", "dr elsey", "temptations", "gaiam", "olight", "dragon shield", "topps", "youtooz",
-        "febreze", "cerakote"
-      ],
+      "_brands_comment": "A title that contains a brand (one list: amazon.exclude_brands, plus the terms marked with 'Brenddir' in data/radar/brand_blocklist.json), an unsellable term (exclude_terms; exclude_terms_by_category for one category) or a ® / ™ sign is never offered. Words match whole, case-insensitive. Beauty keeps tools and devices only (a title with a keep_terms_by_category word, such as a foundation brush, stays): cosmetics need brand trust and a safety file.",
       "exclude_terms": [
         "officially licensed", "disney", "marvel", "star wars", "harry potter",
         "pokemon", "nfl", "nba", "mlb", "nhl", "ncaa", "fifa", "supplement", "vitamin", "gummies",
@@ -509,8 +581,7 @@
           "machine", "tool", "tools", "roller", "dispenser", "stencil", "rack", "dryer", "straightener",
           "curler", "trimmer", "shaver", "epilator", "massager", "steamer", "wand"
         ]
-      },
-      "block_trademark_symbols": true
+      }
     },
     "scheduler": {
       "enabled": false,
@@ -597,7 +668,103 @@
       "kong",
       "armor all",
       "meguiar's",
-      "chemical guys"
+      "chemical guys",
+      "echo dot",
+      "echo show",
+      "echo pop",
+      "fire tv",
+      "fire hd",
+      "blink",
+      "ring doorbell",
+      "jbl",
+      "anker",
+      "soundcore",
+      "roku",
+      "beats",
+      "logitech",
+      "sandisk",
+      "tp-link",
+      "kasa",
+      "airtag",
+      "google nest",
+      "amazon fire",
+      "amazon smart",
+      "amazon echo",
+      "ring battery doorbell",
+      "ring video doorbell",
+      "ring indoor cam",
+      "ring stick up cam",
+      "ring floodlight",
+      "ring spotlight",
+      "google pixel",
+      "oura",
+      "shokz",
+      "kodak",
+      "fujifilm",
+      "instax",
+      "insignia",
+      "life360",
+      "hatch restore",
+      "levoit",
+      "dreo",
+      "bee frontier",
+      "hydrojug",
+      "our place",
+      "sodastream",
+      "nutribullet",
+      "crock-pot",
+      "frost buddy",
+      "medicube",
+      "anua",
+      "laneige",
+      "la roche-posay",
+      "e.l.f.",
+      "lancôme",
+      "lancome",
+      "estée lauder",
+      "estee lauder",
+      "erborian",
+      "covergirl",
+      "victoria's secret",
+      "burt's bees",
+      "vaseline",
+      "pantene",
+      "eos",
+      "chapstick",
+      "tree hut",
+      "mighty patch",
+      "hero cosmetics",
+      "starface",
+      "celimax",
+      "haruharu",
+      "illiyoon",
+      "klairs",
+      "ogee",
+      "manucurist",
+      "clean skin club",
+      "byoma",
+      "biodance",
+      "sol de janeiro",
+      "ole henriksen",
+      "revolution",
+      "dr. squatch",
+      "kitsch",
+      "hanes",
+      "carhartt",
+      "beckham hotel collection",
+      "bonnie plants",
+      "bugmd",
+      "band-aid",
+      "dr. elsey",
+      "dr elsey",
+      "temptations",
+      "gaiam",
+      "olight",
+      "dragon shield",
+      "topps",
+      "youtooz",
+      "febreze",
+      "cerakote"
     ],
     "exclude_terms": [
       "gift card",

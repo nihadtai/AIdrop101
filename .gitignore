@@ -42,6 +42,8 @@ data/radar/enrich_state.json
 data/radar/cj_match_samples.json
 data/radar/scheduler_state.json
 data/radar/brand_blocklist.json
+data/radar/discovered_stores.json
+data/radar/meta_ads/
 data/radar/worker_health.json
 data/radar/*.lock
 data/radar/*.tmp
@@ -50,5 +52,10 @@ data/cj_token.json
 data/llm_usage.jsonl
 /ecommerce.db
 
-# Next.js build output
+# Next.js build output and dependencies
 web/.next/
+web/node_modules/
+web/*.tsbuildinfo
+
+# Downloaded third-party reference videos
+ref.video/

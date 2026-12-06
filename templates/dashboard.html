@@ -10,7 +10,7 @@
             document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem("color-scheme") ?? "dark";
         } catch (e) {}
     </script>
-    <title>ApexCart AI — Autonomous Multi-Agent E-Commerce SaaS</title>
+    <title>ForzaDrop AI — Autonomous Multi-Agent E-Commerce SaaS</title>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
@@ -950,7 +950,7 @@
             <div class="saas-logo-mark">⚡</div>
             <div class="saas-brand-text">
                 <h1>
-                    <span data-i18n="brand_title">ApexCart AI</span>
+                    <span data-i18n="brand_title">ForzaDrop AI</span>
                     <span class="saas-badge-pro">SaaS v2.5</span>
                 </h1>
                 <p data-i18n="brand_subtitle">6-Agent Autonomous E-Commerce Operating System</p>
@@ -1826,7 +1826,8 @@
 
         async function checkStatus() {
             try {
-                const response = await fetch('/api/pipeline/status');
+                const uid = encodeURIComponent(getOrCreateUserId());
+                const response = await fetch(`/api/pipeline/status?user_id=${uid}`);
                 if (response.ok) {
                     const data = await response.json();
 
@@ -2308,14 +2309,16 @@
                                     `;
                                 };
 
+                                const uidQ = encodeURIComponent(getOrCreateUserId());
+                                const livePreviewHref = (store.store_url && store.store_url.startsWith('/store/')) ? store.store_url : `/api/preview/wordpress?user_id=${uidQ}`;
                                 textCard.innerHTML = `
                                     <div style="background: #111126; border: 1px solid #2d2d50; border-radius: 12px; padding: 20px; margin-bottom: 12px;">
                                         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; border-bottom: 1px solid #242442; padding-bottom: 12px; flex-wrap: wrap; gap: 10px;">
                                             <h3 style="color: #fff; margin: 0; font-size: 18px;">🛍️ 3-cü Mərhələ: Mağaza Qurulması Hazırdır</h3>
                                             <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
-                                                <a href="/api/preview/wordpress" target="_blank" style="background: #38bdf8; color: #0f172a; padding: 4px 12px; border-radius: 15px; font-size: 12px; font-weight: bold; text-decoration: none; display: flex; align-items: center; gap: 4px;">👁️ Canlı Önbaxış</a>
-                                                <a href="/api/export/wordpress" target="_blank" style="background: #22c55e; color: #fff; padding: 4px 12px; border-radius: 15px; font-size: 12px; font-weight: bold; text-decoration: none; display: flex; align-items: center; gap: 4px;">🌐 WordPress (.html) Yüklə</a>
-                                                <a href="/api/export/shopify" target="_blank" style="background: #95bf47; color: #fff; padding: 4px 12px; border-radius: 15px; font-size: 12px; font-weight: bold; text-decoration: none; display: flex; align-items: center; gap: 4px;">📥 Shopify CSV</a>
+                                                <a href="${escapeHTML(livePreviewHref)}" target="_blank" style="background: #38bdf8; color: #0f172a; padding: 4px 12px; border-radius: 15px; font-size: 12px; font-weight: bold; text-decoration: none; display: flex; align-items: center; gap: 4px;">👁️ Canlı Önbaxış</a>
+                                                <a href="/api/export/wordpress?user_id=${uidQ}" target="_blank" style="background: #22c55e; color: #fff; padding: 4px 12px; border-radius: 15px; font-size: 12px; font-weight: bold; text-decoration: none; display: flex; align-items: center; gap: 4px;">🌐 WordPress (.html) Yüklə</a>
+                                                <a href="/api/export/shopify?user_id=${uidQ}" target="_blank" style="background: #95bf47; color: #fff; padding: 4px 12px; border-radius: 15px; font-size: 12px; font-weight: bold; text-decoration: none; display: flex; align-items: center; gap: 4px;">📥 Shopify CSV</a>
                                                 <span style="background: rgba(67, 97, 238, 0.2); color: #4361ee; padding: 4px 12px; border-radius: 15px; font-size: 12px; font-weight: bold;">Təsdiq Gözləyir</span>
                                             </div>
                                         </div>
@@ -2496,7 +2499,7 @@
                                             <span style="color:${pfEl.ok ? '#06d6a0' : '#ff6b6b'}; font-weight:700;">🎙️ ElevenLabs v3/v4: ${pfEl.ok ? (pfEl.remaining_chars != null ? `${pfEl.remaining_chars} hərf qalığı` : 'Aktiv (Scoped TTS)') : (pfEl.error || 'Balans xətası')}</span>
                                             <span style="color:${pfFal.ok ? '#06d6a0' : '#ff6b6b'}; font-weight:700;">🎬 Fal.ai: ${pfFal.ok ? 'Aktiv' : (pfFal.error || 'Açar xətası')}</span>
                                         </div>
-                                        <div style="color:#ffd166; font-size:12.5px; font-weight:700;">💰 Dəqiq Təxmini: $${pfCostVal} (LipSync $${Number(pfBd.fal_lipsync_hooks_usd || 0).toFixed(2)} + 3x B-Roll $${Number(pfBd.fal_shared_ai_broll_usd || 0).toFixed(2)} + EL $${Number(pfBd.elevenlabs_voice_timestamps_usd || 0).toFixed(2)})</div>
+                                        <div style="color:#ffd166; font-size:12.5px; font-weight:700;">💰 Dəqiq Təxmini: $${pfCostVal} (Hooks $${Number(pfBd.fal_lipsync_hooks_usd || 0).toFixed(2)} + Outro $${Number(pfBd.fal_cta_outro_usd || 0).toFixed(2)} + B-Roll $${Number(pfBd.fal_shared_ai_broll_usd || 0).toFixed(2)} + UGC Kadr $${Number(pfBd.fal_scene_gen_usd || 0).toFixed(2)} + EL $${Number(pfBd.elevenlabs_voice_timestamps_usd || 0).toFixed(2)})</div>
                                     </div>
                                 ` : '<span style="color:#94a3b8; font-size:12px;">⏳ Pre-Flight API balansı və $/san xərc kalkulyasiyası yoxlanılır...</span>';
 
@@ -2529,11 +2532,15 @@
                                                 <div style="color: #a0a0ff; font-size: 12px; margin-top: 4px;">Dil, Tier, Realistik Avatar və B-Roll şəkillərini seçib <strong>Təsdiq Et</strong> basın. AI Beyni Vision + Self-Critic ilə idarə edir.</div>
                                             </div>
                                             <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-                                                ${(prod && prod.video_ad_url) ? `
+                                                ${hasManualSupplierVid ? `
                                                     <a href="${escapeHTML(prod.video_ad_url)}" target="_blank" style="background: #1c1c38; color: #00d2ff; padding: 7px 12px; border-radius: 8px; text-decoration: none; border: 1px solid #00d2ff; font-size: 12px; font-weight: bold; display: flex; align-items: center; gap: 6px;">
                                                         ▶️ <span>Tədarükçü Video</span>
                                                     </a>
-                                                ` : ''}
+                                                ` : ((prod && (prod.tiktok_search_url || prod.video_ad_url)) ? `
+                                                    <a href="${escapeHTML(prod.tiktok_search_url || prod.video_ad_url)}" target="_blank" style="background: #1c1c38; color: #94a3b8; padding: 7px 12px; border-radius: 8px; text-decoration: none; border: 1px solid #334155; font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px;">
+                                                        🔍 <span>TikTok Axtarışı</span>
+                                                    </a>
+                                                ` : '')}
                                             </div>
                                         </div>
 
@@ -3189,14 +3196,15 @@
                 const est = data.estimate || data.cost_estimate || {};
                 const bd = est.breakdown || {};
                 const estUsd = Number(est.estimated_cost_usd ?? 0).toFixed(2);
-                const falUsd = Number(est.estimated_fal_usd ?? (Number(bd.fal_lipsync_hooks_usd || 0) + Number(bd.fal_shared_ai_broll_usd || 0) + Number(bd.fal_scene_gen_usd || 0))).toFixed(2);
+                const falUsd = Number(est.estimated_fal_usd ?? (Number(bd.fal_lipsync_hooks_usd || 0) + Number(bd.fal_cta_outro_usd || 0) + Number(bd.fal_shared_ai_broll_usd || 0) + Number(bd.fal_scene_gen_usd || 0))).toFixed(2);
                 const blocked = data.ok === false;
                 box.style.background = blocked ? 'rgba(239,68,68,0.12)' : 'rgba(6,214,160,0.08)';
                 box.style.borderColor = blocked ? '#ef4444' : '#2d4a5e';
-                const sceneGenPart = Number(bd.fal_scene_gen_usd || 0) > 0 ? ` + Scene Gen $${Number(bd.fal_scene_gen_usd).toFixed(2)}` : '';
+                const outroPart = Number(bd.fal_cta_outro_usd || 0) > 0 ? ` + Live Outro $${Number(bd.fal_cta_outro_usd).toFixed(2)}` : '';
+                const sceneGenPart = Number(bd.fal_scene_gen_usd || 0) > 0 ? ` + UGC Kadr $${Number(bd.fal_scene_gen_usd).toFixed(2)}` : '';
                 const retryCapPart = est.retry_fal_budget_cap_usd != null ? ` • Retry Max Cap (+25%): $${Number(est.retry_fal_budget_cap_usd).toFixed(2)}` : '';
-                const imgWarnHtml = (!hasSupplierVideo && imgs.length < 3)
-                    ? `<div style="margin-top:6px; font-size:11.5px; color:#ffd166;">⚠️ ${imgs.length} şəkil seçilib — çatışmayan ${3 - imgs.length} bucaq AI ilə yaradılacaq (+$${Number(bd.fal_scene_gen_usd || 0).toFixed(2)}). Daha ucuz olsun deyə 3 şəkil yükləyə bilərsiniz.</div>`
+                const imgWarnHtml = (!hasSupplierVideo)
+                    ? `<div style="margin-top:6px; font-size:11.5px; color:#a7f3d0;">✨ Organic UGC Rejimi: Avatar+Məhsul Anchor (1x) + 3 UGC Kadr (${imgs.length} referans şəkildən) + Live Outro (${est.scene_gen_count || 4} kadr × $0.039)</div>`
                     : '';
                 box.innerHTML = `
                     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
@@ -3204,7 +3212,7 @@
                             <span style="color:${el.ok ? '#06d6a0' : '#ff6b6b'}; font-weight:700;">🎙️ ElevenLabs: ${el.ok ? (el.remaining_chars != null ? `${el.remaining_chars} hərf qalığı (${escapeHTML(el.tier || 'active')})` : 'Aktiv (Scoped TTS)') : escapeHTML(el.error || 'Balans xətası')}</span>
                             <span style="color:${fal.ok ? '#06d6a0' : '#ff6b6b'}; font-weight:700;">🎬 Fal.ai: ${fal.ok ? `Aktiv (~$${falUsd}${retryCapPart})` : escapeHTML(fal.error || 'Açar xətası')}</span>
                         </div>
-                        <div style="color:#ffd166; font-size:12.5px; font-weight:700;">💰 Dəqiq Təxmini: $${estUsd} (LipSync $${Number(bd.fal_lipsync_hooks_usd || 0).toFixed(2)} + 3x B-Roll $${Number(bd.fal_shared_ai_broll_usd || 0).toFixed(2)}${sceneGenPart} + EL $${Number(bd.elevenlabs_voice_timestamps_usd || 0).toFixed(2)})</div>
+                        <div style="color:#ffd166; font-size:12.5px; font-weight:700;">💰 Dəqiq Təxmini: $${estUsd} (Hooks $${Number(bd.fal_lipsync_hooks_usd || 0).toFixed(2)}${outroPart} + 3x B-Roll $${Number(bd.fal_shared_ai_broll_usd || 0).toFixed(2)}${sceneGenPart} + EL $${Number(bd.elevenlabs_voice_timestamps_usd || 0).toFixed(2)})</div>
                     </div>
                     ${imgWarnHtml}
                 `;
@@ -3667,7 +3675,8 @@
             const el = document.getElementById('result-catalog');
             if (!el) return;
             try {
-                const res = await fetch('/api/catalog');
+                const uid = encodeURIComponent(getOrCreateUserId());
+                const res = await fetch(`/api/catalog?user_id=${uid}`);
                 if (!res.ok) return;
                 const data = await res.json();
                 el.style.whiteSpace = 'normal';
@@ -3692,7 +3701,7 @@
 
         async function submitApproval(decision, explicitStoreConfig = null, selectedCatalogId = null, extraFields = null) {
             try {
-                let reqBody = { decision: decision };
+                let reqBody = { decision: decision, user_id: getOrCreateUserId() };
 
                 if (explicitStoreConfig) {
                     reqBody.store_config = explicitStoreConfig;
@@ -3807,7 +3816,8 @@
             addLog('Nəticələr yüklənir...', 'info');
 
             try {
-                const response = await fetch('/api/pipeline/results');
+                const uid = encodeURIComponent(getOrCreateUserId());
+                const response = await fetch(`/api/pipeline/results?user_id=${uid}`);
                 if (response.ok) {
                     const data = await response.json();
                     window.latestResults = data;
@@ -3826,7 +3836,8 @@
                 try { eventSource.close(); } catch(e){}
             }
 
-            eventSource = new EventSource('/api/pipeline/logs');
+            const uid = encodeURIComponent(getOrCreateUserId());
+            eventSource = new EventSource(`/api/pipeline/logs?user_id=${uid}`);
 
             eventSource.onmessage = function (event) {
                 try {
@@ -4087,14 +4098,16 @@
 
                     el.style.whiteSpace = 'normal';
                     el.style.fontFamily = 'inherit';
+                    const uidQ = encodeURIComponent(getOrCreateUserId());
+                    const storeResPreviewHref = (sectionData.store_url && sectionData.store_url.startsWith('/store/')) ? sectionData.store_url : `/api/preview/wordpress?user_id=${uidQ}`;
                     el.innerHTML = `
                         <div style="background: #1c1c38; border: 1px solid #2d2d50; border-radius: 12px; padding: 22px;">
                             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; flex-wrap: wrap; gap: 10px;">
                                 <h3 style="color: #fff; font-size: 22px; margin: 0;">🛍️ ${escapeHTML(cp.product_title || 'Mağaza Səhifəsi')}</h3>
                                 <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-                                    <a href="/api/preview/wordpress" target="_blank" style="background: #38bdf8; color: #0f172a; padding: 6px 14px; border-radius: 6px; text-decoration: none; font-size: 13px; font-weight: bold; display: flex; align-items: center; gap: 5px;">👁️ Canlı Önbaxış</a>
-                                    <a href="/api/export/wordpress" target="_blank" style="background: #22c55e; color: #fff; padding: 6px 14px; border-radius: 6px; text-decoration: none; font-size: 13px; font-weight: bold; display: flex; align-items: center; gap: 5px;">🌐 WordPress (.html) Yüklə</a>
-                                    <a href="/api/export/shopify" target="_blank" style="background: #95bf47; color: #fff; padding: 6px 14px; border-radius: 6px; text-decoration: none; font-size: 13px; font-weight: bold; display: flex; align-items: center; gap: 5px;">📥 Shopify CSV</a>
+                                    <a href="${escapeHTML(storeResPreviewHref)}" target="_blank" style="background: #38bdf8; color: #0f172a; padding: 6px 14px; border-radius: 6px; text-decoration: none; font-size: 13px; font-weight: bold; display: flex; align-items: center; gap: 5px;">👁️ Canlı Önbaxış</a>
+                                    <a href="/api/export/wordpress?user_id=${uidQ}" target="_blank" style="background: #22c55e; color: #fff; padding: 6px 14px; border-radius: 6px; text-decoration: none; font-size: 13px; font-weight: bold; display: flex; align-items: center; gap: 5px;">🌐 WordPress (.html) Yüklə</a>
+                                    <a href="/api/export/shopify?user_id=${uidQ}" target="_blank" style="background: #95bf47; color: #fff; padding: 6px 14px; border-radius: 6px; text-decoration: none; font-size: 13px; font-weight: bold; display: flex; align-items: center; gap: 5px;">📥 Shopify CSV</a>
                                 </div>
                             </div>
                             ${dsBanner}
@@ -5513,7 +5526,8 @@
             try {
                 addLog('🔄 Pipeline sıfırlanır...', 'warn');
                 stopPolling();
-                const res = await fetch('/?reset=true');
+                const uid = encodeURIComponent(getOrCreateUserId());
+                const res = await fetch(`/api/pipeline/reset?user_id=${uid}`, { method: 'POST' });
                 if (res.ok) {
                     setSystemStatus(false);
                     stages.forEach(stage => {
@@ -5640,7 +5654,7 @@
         // Bilingual AZ / EN Dictionary
         const SAAS_I18N = {
             az: {
-                brand_title: "ApexCart AI",
+                brand_title: "ForzaDrop AI",
                 brand_subtitle: "6-Agentli Avtonom E-Ticarət Əməliyyat Sistemi",
                 nav_workspace: "İdarəetmə Paneli",
                 nav_landing: "SaaS Vitrin & Qiymətlər",
@@ -5692,7 +5706,7 @@
                 logs_title: "🖥️ Canlı Sistem Telemetriyası (SSE Logs)"
             },
             en: {
-                brand_title: "ApexCart AI",
+                brand_title: "ForzaDrop AI",
                 brand_subtitle: "6-Agent Autonomous E-Commerce Operating System",
                 nav_workspace: "Workspace App",
                 nav_landing: "SaaS Landing & Pricing",

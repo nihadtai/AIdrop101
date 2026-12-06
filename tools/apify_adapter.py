@@ -248,14 +248,18 @@ def check_budget(max_charge_usd: float, purpose: str) -> Optional[Dict[str, Any]
 # ──────────────────────────── RUNS ───────────────────────────────────────────
 
 def _run_cost(run: Dict[str, Any], fallback: float) -> float:
-    """What the run was billed: ``usageTotalUsd``, else the charged events, else ``fallback``."""
+    """
+    What the run was billed: the largest of ``usageTotalUsd``, the charged events and ``fallback``.
+    Right after a pay-per-event run ends both the usage and the event counts may still hold only
+    the start event (seen: $0.0001 reported, $0.0443 billed for 61 ads), so the estimate from the
+    returned results is the floor.
+    """
     total = run.get("usageTotalUsd")
-    if isinstance(total, (int, float)) and total > 0:
-        return float(total)
+    total = float(total) if isinstance(total, (int, float)) and not isinstance(total, bool) else 0.0
     events = ((run.get("pricingInfo") or {}).get("pricingPerEvent") or {}).get("actorChargeEvents") or {}
     counts = run.get("chargedEventCounts") or {}
     charged = sum(float(n) * float((events.get(name) or {}).get("eventPriceUsd") or 0.0) for name, n in counts.items())
-    return charged if charged > 0 else fallback
+    return max(total, charged, fallback)
 
 
 def _abort(run_id: str, token: str) -> None:

@@ -170,3 +170,16 @@ def test_connection_check_shows_the_plan_the_cycle_and_the_caps(apify, monkeypat
 
     monkeypatch.setattr(aa, "get_token", lambda: "")
     assert aa.connection_check() == {"ok": False, "message": "APIFY_TOKEN əskikdir."}
+
+
+def test_a_run_reported_before_its_events_are_counted_is_charged_by_its_results(apify):
+    # seen live: 61 ads billed $0.0443 while the finished run still said $0.0001 and one start event
+    apify["start"] = {
+        "id": "r3", "status": "SUCCEEDED", "defaultDatasetId": "d3", "usageTotalUsd": 0.0001,
+        "chargedEventCounts": {"apify-actor-start": 1},
+        "pricingInfo": {"pricingPerEvent": {"actorChargeEvents": {"apify-actor-start": {"eventPriceUsd": 0.00005}}}},
+    }
+    apify["items"] = [{"ad": i} for i in range(61)]
+    _run(purpose="meta_ads_discovery", start_usd=0.00005, per_result_usd=0.00075)
+    spent = _ledger(rc.RADAR_DATA_DIR)["cycles"]["2026-11-06"]["by_purpose"]["meta_ads_discovery"]
+    assert spent == pytest.approx(0.00005 + 61 * 0.00075)

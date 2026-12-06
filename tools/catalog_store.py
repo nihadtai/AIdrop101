@@ -13,17 +13,21 @@ CATALOG_FILE = PROJECT_ROOT / "data" / "winning_catalog.json"
 _CATALOG_LOCK = threading.Lock()
 
 
-def load_catalog() -> List[Dict[str, Any]]:
-    """Load saved winning products catalog from disk."""
+def load_catalog(user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Load saved winning products catalog from disk (optionally scoped to a specific user_id)."""
     with _CATALOG_LOCK:
         if not CATALOG_FILE.exists():
             return []
         try:
             data = json.loads(CATALOG_FILE.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
+            items = data if isinstance(data, list) else []
         except Exception as err:
             logger.warning(f"Failed to read winning_catalog.json: {err}")
             return []
+    if user_id:
+        uid = user_id.strip()
+        return [it for it in items if (it.get("user_id") or "default_user") == uid]
+    return items
 
 
 def _write_catalog(items: List[Dict[str, Any]]) -> None:
@@ -38,6 +42,8 @@ def save_catalog_item(entry: Dict[str, Any]) -> Dict[str, Any]:
         item["id"] = f"win_{uuid.uuid4().hex[:10]}"
     if not item.get("created_at"):
         item["created_at"] = datetime.now().isoformat(timespec="seconds")
+    item_uid = (item.get("user_id") or "default_user").strip() or "default_user"
+    item["user_id"] = item_uid
 
     with _CATALOG_LOCK:
         items = []
@@ -49,17 +55,19 @@ def save_catalog_item(entry: Dict[str, Any]) -> Dict[str, Any]:
             except Exception:
                 items = []
 
-        # Deduplicate by id or normalized product name from same pipeline run
+        # Deduplicate ONLY within the same user_id & (id OR normalized product name + thread/binding)
         prod_name = str((item.get("product") or {}).get("name") or "").strip().lower()
+        b_sku = str(item.get("binding_sku") or "").strip().lower()
         existing_idx = next(
             (
                 i
                 for i, cur in enumerate(items)
                 if cur.get("id") == item["id"]
                 or (
-                    prod_name
+                    (cur.get("user_id") or "default_user") == item_uid
+                    and prod_name
                     and str((cur.get("product") or {}).get("name") or "").strip().lower() == prod_name
-                    and cur.get("thread_id") == item.get("thread_id")
+                    and (not b_sku or str(cur.get("binding_sku") or "").strip().lower() == b_sku)
                 )
             ),
             None,
@@ -70,22 +78,23 @@ def save_catalog_item(entry: Dict[str, Any]) -> Dict[str, Any]:
         else:
             items.insert(0, item)
 
-        # Keep latest 50 catalog items with bounded memory
-        _write_catalog(items[:50])
+        # Keep latest 200 catalog items across tenants with bounded memory
+        _write_catalog(items[:200])
 
     return item
 
 
-def get_catalog_item(item_id: str) -> Optional[Dict[str, Any]]:
-    """Retrieve a single catalog entry by ID."""
-    for item in load_catalog():
-        if item.get("id") == item_id:
+def get_catalog_item(item_id: str, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Retrieve a single catalog entry by ID (or binding_sku)."""
+    key = (item_id or "").strip()
+    for item in load_catalog(user_id=user_id):
+        if item.get("id") == key or (item.get("binding_sku") and item.get("binding_sku") == key):
             return item
     return None
 
 
-def delete_catalog_item(item_id: str) -> bool:
-    """Remove a catalog entry by ID."""
+def delete_catalog_item(item_id: str, user_id: Optional[str] = None) -> bool:
+    """Remove a catalog entry by ID (scoped to user_id when provided)."""
     with _CATALOG_LOCK:
         if not CATALOG_FILE.exists():
             return False
@@ -96,7 +105,14 @@ def delete_catalog_item(item_id: str) -> bool:
         except Exception:
             return False
 
-        filtered = [cur for cur in raw if cur.get("id") != item_id]
+        uid = user_id.strip() if user_id else None
+        filtered = [
+            cur for cur in raw
+            if not (
+                cur.get("id") == item_id
+                and (uid is None or (cur.get("user_id") or "default_user") == uid)
+            )
+        ]
         if len(filtered) == len(raw):
             return False
         _write_catalog(filtered)

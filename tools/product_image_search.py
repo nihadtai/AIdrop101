@@ -39,7 +39,10 @@ _TRUSTED_ECOM_DOMAINS = (
     "cbu01.alicdn.com",
     "mm.bing.net",
 )
-_BAD_TOKENS = ("logo", "icon", "avatar", "sprite", "1x1", "placeholder", "favicon", "badge")
+_BAD_TOKENS = (
+    "logo", "icon", "avatar", "sprite", "1x1", "placeholder", "favicon", "badge",
+    "ytimg.com", "img.youtube.com", "vimeocdn.com", "maxresdefault", "hqdefault", "sddefault", "mqdefault",
+)
 
 
 def _extract_bing_candidates(html_text: str) -> list[str]:

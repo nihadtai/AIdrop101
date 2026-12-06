@@ -12,7 +12,11 @@ This module keeps an append-only history in ``data/radar/radar_history.db``:
 * ``score_decisions`` - what users did with the products Agent 1 showed (``tools.score_calibration``);
   never pruned, it is the calibration data
 
-Item keys: Amazon = ASIN, Shopify = product URL (the only identifier old reports also carry).
+Item keys: Amazon = ASIN, Shopify = product URL (the only identifier old reports also carry),
+TikTok Shop = product id, TikTok video / Instagram post = their id, Meta ad = landing product URL
+(the ad id when there is no landing page). ``sold`` is the units-sold counter of TikTok Shop,
+``views`` the plays (or likes) of a video/post and the active ad count of a Meta product,
+``posted_at`` when the video/post was published or the oldest active ad started.
 Recording never raises into a scan: a history failure must not lose the scan itself.
 """
 
@@ -35,7 +39,11 @@ NEW_PRODUCT_DAYS = 14
 OBSERVATION_FIELDS = (
     "source", "item_key", "list_type", "observed_at", "origin", "category", "rank", "best_rank",
     "price", "compare_at", "available", "reviews", "rating", "pct_change", "title", "image", "url",
+    "sold", "views", "posted_at",
 )
+
+# Columns added after the first release: ALTER TABLE for databases created before them.
+_ADDED_COLUMNS = {"sold": "INTEGER", "views": "INTEGER", "posted_at": "TEXT"}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS observations (
@@ -43,6 +51,7 @@ CREATE TABLE IF NOT EXISTS observations (
     observed_at TEXT NOT NULL, origin TEXT, category TEXT, rank INTEGER, best_rank INTEGER,
     price REAL, compare_at REAL, available INTEGER, reviews INTEGER, rating REAL,
     pct_change INTEGER, title TEXT, image TEXT, url TEXT,
+    sold INTEGER, views INTEGER, posted_at TEXT,
     PRIMARY KEY (source, item_key, list_type, observed_at)
 );
 CREATE INDEX IF NOT EXISTS ix_obs_time ON observations (observed_at);
@@ -63,6 +72,7 @@ CREATE INDEX IF NOT EXISTS ix_members_cluster ON cluster_members (cluster_id);
 CREATE INDEX IF NOT EXISTS ix_obs_origin ON observations (origin);
 CREATE TABLE IF NOT EXISTS trend_cache (cache_key TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS cj_cache (cache_key TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ads_cache (cache_key TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS score_decisions (
     decision_id TEXT PRIMARY KEY, shown_at TEXT NOT NULL, user_id TEXT NOT NULL, thread_id TEXT NOT NULL DEFAULT '',
     cluster_id TEXT NOT NULL, title TEXT, category TEXT, country TEXT, final REAL, confidence REAL,
@@ -76,13 +86,30 @@ def db_path() -> str:
     return str(radar_common.RADAR_DATA_DIR / "radar_history.db")
 
 
+_migrated: set = set()
+
+
+def _migrate(conn: sqlite3.Connection, path: str) -> None:
+    """Add the columns of ``_ADDED_COLUMNS`` an older database lacks (once per path and process)."""
+    if path in _migrated:
+        return
+    have = {row[1] for row in conn.execute("PRAGMA table_info(observations)")}
+    for name, kind in _ADDED_COLUMNS.items():
+        if name not in have:
+            conn.execute(f"ALTER TABLE observations ADD COLUMN {name} {kind}")
+    conn.commit()
+    _migrated.add(path)
+
+
 @contextlib.contextmanager
 def connect() -> Iterator[sqlite3.Connection]:
     """Serialised, committing connection to the history database."""
     with SQLITE_WRITE_LOCK:
-        conn = open_sqlite_conn(db_path())
+        path = db_path()
+        conn = open_sqlite_conn(path)
         try:
             conn.executescript(_SCHEMA)
+            _migrate(conn, path)
             with conn:
                 yield conn
         finally:
@@ -223,4 +250,5 @@ def prune(days: int = 120) -> int:
         conn.execute("DELETE FROM catalog_index WHERE last_seen < ?", (cutoff,))
         conn.execute("DELETE FROM trend_cache WHERE fetched_at < ?", (cutoff,))
         conn.execute("DELETE FROM cj_cache WHERE fetched_at < ?", (cutoff,))
+        conn.execute("DELETE FROM ads_cache WHERE fetched_at < ?", (cutoff,))
         return conn.total_changes - before

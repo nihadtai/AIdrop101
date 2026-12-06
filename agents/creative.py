@@ -30,6 +30,7 @@ from tools.fal_video_engine import (
     check_creative_preflight,
     compute_actual_creative_cost,
     estimate_creative_cost,
+    generate_avatar_holding_product_keyframe,
     generate_hook_lipsync_video,
     generate_product_scene_images,
     generate_shared_ai_broll_clips,
@@ -46,7 +47,7 @@ class HookVariant(BaseModel):
         default="pain_point",
     )
     hook_text: str = Field(
-        description="4.0-4.5 second scroll-stopping opening hook spoken directly to camera (10-13 words)"
+        description="3.2-4.2 second genuine conversational opening hook spoken to camera while holding the product (8-12 words)"
     )
     avatar_gesture_prompt: Optional[str] = Field(
         default=None,
@@ -56,17 +57,17 @@ class HookVariant(BaseModel):
 
 class HybridCreativeScriptPlan(BaseModel):
     hook_variants: List[HookVariant] = Field(
-        description="Distinct 4-second UGC opening hooks (1 to 3 variants sharing the same body and CTA)"
+        description="Distinct UGC opening hooks (1 to 3 variants sharing the same body and CTA)"
     )
     shared_body_script: str = Field(
-        description="8-10 second spoken product demonstration voiceover covering key benefits & problem solved (22-30 words)"
+        description="6.5-9.0 second natural creator voiceover covering POV touch, real-life action & payoff (18-26 words)"
     )
     shared_cta_text: str = Field(
-        description="3.5-4.5 second urgency offer & Call-To-Action citing discount & guarantee (9-13 words)"
+        description="2.5-3.5 second sincere camera-facing creator recommendation & launch offer CTA (6-10 words)"
     )
     visual_instructions: str = Field(
-        description="3-scene commercial storyboard summary",
-        default="Scene 1: Lip-Synced UGC Hook | Scene 2: Full-Screen Product B-Roll | Scene 3: Branded Offer CTA End-Card",
+        description="3-scene reference UGC storyboard summary",
+        default="Scene 1: Product-in-Hand Creator Hook | Scene 2: 3-Beat POV & Creator Action B-Roll | Scene 3: Live Creator Outro + Minimal Offer Badge",
     )
 
 
@@ -76,6 +77,11 @@ PLACEHOLDER_IMAGE_PATTERNS = (
     "no-image",
     "default-product",
     "via.placeholder.com",
+    "ytimg.com",
+    "img.youtube.com",
+    "vimeocdn.com",
+    "maxresdefault",
+    "hqdefault",
 )
 
 
@@ -359,7 +365,13 @@ class CreativeAgent(BaseAgent):
         store = dict(state.get("store") or {})
         store_config = dict(state.get("store_config") or store.get("store_config") or {})
         brand = dict(state.get("brand_identity") or state.get("brand") or {})
+        store_ds = store.get("design_system") or (store.get("copy") or {}).get("design_system") or {}
+        if isinstance(store_ds, dict) and isinstance(store_ds.get("colors"), dict) and not brand.get("color_palette"):
+            brand["color_palette"] = dict(store_ds["colors"])
+        if not brand.get("brand_name") and store_config.get("brand_name"):
+            brand["brand_name"] = store_config["brand_name"]
         creative_cfg = dict(state.get("creative_config") or {})
+        market_research_report = str(state.get("market_research_report") or "").strip()
 
         ad_language = (creative_cfg.get("ad_language") or "en").strip().lower()
         if ad_language not in ("en", "az", "de", "fr"):
@@ -452,6 +464,8 @@ class CreativeAgent(BaseAgent):
         lang_names = {"en": "Global US/EU English", "az": "Azərbaycan dili", "de": "Deutsch (German)", "fr": "Français (French)"}
 
         director_broll_prompts: List[str] = []
+        director_broll_keyframe_prompts: List[str] = []
+        director_anchor_prompt: str = ""
         director_report: Dict[str, Any] = {}
         try:
             brain = CreativeDirectorBrain(
@@ -470,6 +484,7 @@ class CreativeAgent(BaseAgent):
                 ad_language=ad_language,
                 rejection_feedback=rejection_feedback,
                 custom_script_text=custom_script_text,
+                market_research_report=market_research_report,
             )
             script_plan = HybridCreativeScriptPlan(
                 hook_variants=[
@@ -484,6 +499,8 @@ class CreativeAgent(BaseAgent):
                 shared_cta_text=directed_plan.shared_cta_text,
                 visual_instructions=directed_plan.visual_instructions,
             )
+            director_anchor_prompt = str(getattr(directed_plan, "anchor_holding_prompt", "") or "").strip()
+            director_broll_keyframe_prompts = list(getattr(directed_plan, "broll_keyframe_prompts", None) or [])
             director_broll_prompts = list(directed_plan.broll_shot_prompts or [])
             crit_score = (director_report.get("critique") or {}).get("total_score")
             if crit_score is not None:
@@ -495,8 +512,8 @@ class CreativeAgent(BaseAgent):
             logger.warning(f"🧠 CreativeDirectorBrain fallback to single-pass script plan: {brain_err}")
             if custom_script_text:
                 parts = [p.strip() for p in re.split(r"[.!?]+", custom_script_text) if p.strip()]
-                base_hook = parts[0] if parts else f"Wait until you see what this {product_name_display} can do"
-                base_cta = parts[-1] if len(parts) > 2 else f"Grab fifty percent off today for ${selling_price:.2f} with a thirty day guarantee"
+                base_hook = parts[0] if parts else f"You need to see what this {product_name_display} actually does"
+                base_cta = parts[-1] if len(parts) > 2 else f"Ten out of ten recommend — grab fifty percent off today"
                 base_body = ". ".join(parts[1:-1]) if len(parts) > 2 else custom_script_text
                 script_plan = HybridCreativeScriptPlan(
                     hook_variants=[HookVariant(hook_type="pain_point", hook_text=base_hook)],
@@ -504,17 +521,24 @@ class CreativeAgent(BaseAgent):
                     shared_cta_text=base_cta,
                 )
             else:
+                mr_line = (
+                    f"MARKET INTELLIGENCE: {market_research_report[:800]}\n"
+                    if market_research_report
+                    else ""
+                )
                 prompt = (
-                    f"Create a high-converting Hybrid AI UGC script plan in **{lang_names[ad_language]}**.\n"
+                    f"Create an organic-style Hybrid AI UGC script plan in **{lang_names[ad_language]}**.\n"
                     f"PRODUCT: {product_name_display}\n"
                     f"PRODUCT CONTEXT: {json.dumps(product, ensure_ascii=False)}\n"
+                    f"{mr_line}"
                     f"OFFER DETAILS: Price ${selling_price:.2f} (50% OFF launch offer), Tracked Shipping ({delivery_days}), 30-Day Money-Back Guarantee\n"
                     f"CREATOR PERSONA: {avatar_preset['name']} ({avatar_preset['style']})\n"
                     f"{f'USER FEEDBACK TO APPLY: {rejection_feedback}' if rejection_feedback else ''}\n\n"
                     f"OUTPUT EXACTLY {variant_count} distinct hook_variants (covering: pain_point, curiosity, social_proof) "
-                    f"that ALL seamlessly flow into 1 shared_body_script (22-30 words) and 1 shared_cta_text (9-13 words).\n"
+                    f"that ALL seamlessly flow into 1 natural shared_body_script (18-26 words) and 1 camera-facing recommendation shared_cta_text (6-10 words).\n"
                     f"CRITICAL SPEECH RULES:\n"
-                    f"- Each hook_text MUST be 10-13 spoken words (~4.0-4.5s) directly addressing the viewer on camera.\n"
+                    f"- Sound like a real friend holding the product on phone camera (zero robotic sales cliches).\n"
+                    f"- Each hook_text MUST be 8-12 spoken words (~3.2-4.2s).\n"
                     f"- Spell out numbers naturally in {lang_names[ad_language]} where helpful, and do NOT use emojis or hashtags."
                 )
                 response_text = await self._call_gemini(
@@ -531,10 +555,36 @@ class CreativeAgent(BaseAgent):
             ad_language=ad_language,
         )
 
-        # 4. Generate SHARED Assets ONCE: first TTS body/CTA + Playwright cards so we know exact Scene 2 duration for B-Roll
+        # 4. Generate SHARED Assets ONCE: Anchor Composite ("Avatar holding product") + Body/CTA TTS + Live CTA Outro + Static Cards
         logger.info(
             f"Generating shared creative assets [{quality_tier} | {ad_language} | {variant_count} variants | est ${est_info['estimated_cost_usd']:.2f} | cap ${est_info.get('retry_fal_budget_cap_usd', est_info['estimated_fal_usd']):.2f}]..."
         )
+        original_avatar_url = avatar_image_url
+        frame_wh = (1080, 1920) if quality_tier == "cinema" else (720, 1280)
+
+        async def _prepare_anchor_keyframe() -> tuple[str, float]:
+            if not primary_product_img or broll_mode == "studio_only":
+                return original_avatar_url, 0.0
+            res_anchor = await loop.run_in_executor(
+                None,
+                lambda: generate_avatar_holding_product_keyframe(
+                    avatar_image_url=original_avatar_url,
+                    product_image_url=primary_product_img,
+                    product_name=product_name_display,
+                    output_dir=AD_VIDEO_DIR,
+                    run_uid=run_uid,
+                    anchor_prompt=director_anchor_prompt or None,
+                    cache_dir=cache_dir,
+                    frame_size=frame_wh,
+                    gemini_client=self.client,
+                ),
+            )
+            c_url = str(res_anchor.get("file_path") or original_avatar_url)
+            c_cost = 0.0 if res_anchor.get("from_cache") else float(res_anchor.get("cost_usd") or 0.0)
+            if not res_anchor.get("fallback_used"):
+                progress_logs.append("📸 Anchor Kadr: Avatar + Məhsul (Product-in-Hand) birləşdirildi")
+            return c_url, c_cost
+
         shared_body_task = self._tts_with_retry(
             text=script_plan.shared_body_script,
             avatar_id=avatar_id,
@@ -567,14 +617,55 @@ class CreativeAgent(BaseAgent):
                 language=ad_language,
             ),
         )
-        shared_body_seg, shared_cta_seg, cards_info = await asyncio.gather(
+        anchor_res, shared_body_seg, shared_cta_seg, cards_info = await asyncio.gather(
+            _prepare_anchor_keyframe(),
             shared_body_task,
             shared_cta_task,
             cards_task,
         )
+        composite_avatar_url, anchor_cost_usd = anchor_res
         target_scene2_dur = float(shared_body_seg.get("duration") or 0.0)
 
-        # Shared Scene 2 B-Roll (Real supplier video $0 OR 3 parallel cached AI I2V clips driven by Director Brain prompts)
+        offer_badge_by_lang = {
+            "en": f"50% OFF Today • ${selling_price:.2f}",
+            "az": f"Bu gün 50% Endirim • ${selling_price:.2f}",
+            "de": f"Heute 50% Rabatt • ${selling_price:.2f}",
+            "fr": f"-50% Aujourd'hui • ${selling_price:.2f}",
+        }
+        offer_badge_text = offer_badge_by_lang.get(ad_language, offer_badge_by_lang["en"])
+
+        async def _prepare_shared_cta_outro() -> tuple[Optional[str], Optional[Dict[str, Any]]]:
+            if broll_mode == "studio_only":
+                return None, None
+            cta_dest = AD_VIDEO_DIR / f"shared_cta_lipsync_{run_uid}.mp4"
+            try:
+                # Use clean original_avatar_url for Scene 3 Outro (matches OpenArt 00:13 smiling camera cut — avoids repeating Scene 1 pose!)
+                cta_det = await loop.run_in_executor(
+                    None,
+                    lambda: generate_hook_lipsync_video(
+                        avatar_image_url=original_avatar_url,
+                        hook_audio_path=shared_cta_seg["file_path"],
+                        dest_video_path=cta_dest,
+                        quality_tier=quality_tier,
+                        return_details=True,
+                        cache_dir=cache_dir,
+                        cache_key="shared_cta_lipsync",
+                        max_fal_budget_usd=round(per_variant_lipsync_cap * 1.5, 3),
+                        progress_cb=lambda msg: progress_logs.append(f"Scene 3 Outro: {msg}"),
+                        avatar_direction_prompt=(
+                            "Warm authentic UGC creator smiling directly into smartphone camera sharing "
+                            "an enthusiastic genuine final recommendation in natural indoor daylight"
+                        ),
+                    ),
+                )
+                return cta_det["file_path"], cta_det
+            except CreativeBalanceError:
+                raise
+            except Exception as cta_err:
+                logger.warning(f"Scene 3 Live Creator Outro fallback to CTA card: {cta_err}")
+                return None, None
+
+        # Shared Scene 2 B-Roll (Real supplier video $0 OR 3 cohesive Avatar+Product UGC keyframes -> AI I2V clips)
         async def _prepare_shared_broll() -> tuple[List[str], str, List[Dict[str, Any]], float, int]:
             if downloaded_supplier_clips:
                 return downloaded_supplier_clips, "Verified Supplier / Manual Video ($0)", [], 0.0, 0
@@ -582,7 +673,6 @@ class CreativeAgent(BaseAgent):
                 return [], "Studio Multi-Angle Product Motion ($0)", [], 0.0, 0
 
             target_broll_n = int(QUALITY_TIERS[quality_tier]["broll_clip_count"])
-            frame_wh = (1080, 1920) if quality_tier == "cinema" else (720, 1280)
             scene_res = await loop.run_in_executor(
                 None,
                 lambda: generate_product_scene_images(
@@ -592,6 +682,11 @@ class CreativeAgent(BaseAgent):
                     run_uid=run_uid,
                     target_count=target_broll_n,
                     frame_size=frame_wh,
+                    avatar_image_url=original_avatar_url,
+                    custom_scene_prompts=director_broll_keyframe_prompts or None,
+                    use_ugc_composite_scenes=True,
+                    cache_dir=cache_dir,
+                    anchor_keyframe_path=composite_avatar_url,
                 ),
             )
             scene_img_paths = scene_res["image_paths"]
@@ -612,16 +707,19 @@ class CreativeAgent(BaseAgent):
             )
             tier_label = QUALITY_TIERS[quality_tier]["broll_model"].split("/")[-1]
             gen_cnt = int(scene_res.get("generated_count") or 0)
-            src_note = f"+{gen_cnt} AI Scene" if gen_cnt > 0 else f"{len(scene_img_paths)} Qalereya Şəkli"
+            src_note = f"+{gen_cnt} UGC Kadr" if gen_cnt > 0 else f"{len(scene_img_paths)} Qalereya Şəkli"
             return (
                 broll_details["clip_paths"],
-                f"Fal.ai {len(broll_details['clip_paths'])}-Klip AI B-Roll ({tier_label} | {src_note})",
+                f"Fal.ai {len(broll_details['clip_paths'])}-Klip AI UGC B-Roll ({tier_label} | {src_note})",
                 broll_details["clips_meta"],
                 float(scene_res.get("cost_usd") or 0.0),
                 gen_cnt,
             )
 
-        shared_broll_clips, broll_label, broll_clips_meta, scene_gen_usd, scene_gen_cnt = await _prepare_shared_broll()
+        (shared_broll_clips, broll_label, broll_clips_meta, scene_gen_usd, scene_gen_cnt), (
+            shared_cta_video_path,
+            cta_lipsync_details,
+        ) = await asyncio.gather(_prepare_shared_broll(), _prepare_shared_cta_outro())
 
         # Persist run manifest so any failed variant can be retried later at $0 shared cost
         manifest_data = {
@@ -631,7 +729,12 @@ class CreativeAgent(BaseAgent):
             "quality_tier": quality_tier,
             "avatar_id": avatar_id,
             "avatar_name": avatar_preset["name"],
-            "avatar_image_url": avatar_image_url,
+            "avatar_image_url": original_avatar_url,
+            "composite_avatar_url": composite_avatar_url,
+            "shared_cta_video_path": shared_cta_video_path,
+            "cta_lipsync_details": cta_lipsync_details,
+            "offer_badge_text": offer_badge_text,
+            "anchor_cost_usd": anchor_cost_usd,
             "primary_product_img": primary_product_img,
             "gallery_urls": gallery_urls,
             "shared_body_script": script_plan.shared_body_script,
@@ -655,111 +758,47 @@ class CreativeAgent(BaseAgent):
         except Exception as m_err:
             logger.debug(f"Cache manifest write note: {m_err}")
 
-        # 5. Build each Hook Variant independently (return_exceptions=True so 1 failure NEVER wastes other variants or B-Roll)
+        # 5. Build each Hook Variant independently via shared helper (1 failure NEVER wastes other variants or shared assets)
         per_variant_est = round(est_info["estimated_cost_usd"] / max(len(hooks), 1), 2)
-        shared_broll_and_scene_usd = round(
-            sum(float(c.get("cost_usd") or 0.0) for c in broll_clips_meta) + scene_gen_usd, 3
+        cta_outro_cost = float((cta_lipsync_details or {}).get("cost_usd") or 0.0)
+        shared_total_usd = round(
+            sum(float(c.get("cost_usd") or 0.0) for c in broll_clips_meta) + scene_gen_usd + anchor_cost_usd + cta_outro_cost,
+            3,
         )
-        el_rate_1k = ELEVENLABS_RATE_PER_1K_CHARS.get(QUALITY_TIERS[quality_tier]["elevenlabs_model"], 0.18)
         shared_el_chars = len(script_plan.shared_body_script) + len(script_plan.shared_cta_text)
 
         async def _build_variant(idx: int, hv: HookVariant) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
             try:
-                hook_seg = await self._tts_with_retry(
-                    text=hv.hook_text,
-                    avatar_id=avatar_id,
-                    output_filename=f"hook_{idx+1}_{run_uid}.mp3",
-                    language=ad_language,
-                    quality_tier=quality_tier,
-                    cache_dir=cache_dir,
-                    cache_key=f"hook_tts_v{idx+1}",
-                )
-
-                lipsync_dest = AD_VIDEO_DIR / f"hook_lipsync_{idx+1}_{run_uid}.mp4"
-                hook_details = await loop.run_in_executor(
-                    None,
-                    lambda: generate_hook_lipsync_video(
-                        avatar_image_url=avatar_image_url,
-                        hook_audio_path=hook_seg["file_path"],
-                        dest_video_path=lipsync_dest,
-                        quality_tier=quality_tier,
-                        return_details=True,
-                        cache_dir=cache_dir,
-                        cache_key=f"lipsync_v{idx+1}",
-                        max_fal_budget_usd=per_variant_lipsync_cap,
-                        progress_cb=lambda msg: progress_logs.append(f"Variant #{idx+1}: {msg}"),
-                        avatar_direction_prompt=hv.avatar_gesture_prompt,
-                    ),
-                )
-                hook_video_path = hook_details["file_path"]
-
-                merged_audio = await loop.run_in_executor(
-                    None,
-                    lambda: concat_audio_segments_with_words(
-                        [hook_seg, shared_body_seg, shared_cta_seg],
-                        output_filename=f"ad_voice_master_{idx+1}_{run_uid}.mp3",
-                    ),
-                )
-
-                unique_video_filename = f"rendered_ugc_ad_{idx+1}_{run_uid}.mp4"
-                full_text = f"{hv.hook_text}. {script_plan.shared_body_script}. {script_plan.shared_cta_text}"
-                render_raw = await loop.run_in_executor(
-                    None,
-                    lambda: render_ugc_commercial_ad(
-                        product_image_url=primary_product_img,
-                        avatar_image_url=avatar_image_url,
-                        voiceover_path=merged_audio["file_path"],
-                        hook_text=hv.hook_text,
-                        full_script_text=full_text,
-                        cta_text=script_plan.shared_cta_text,
-                        ugc_avatar_video_path=hook_video_path,
-                        output_filename=unique_video_filename,
-                        product_name=product_name_display,
-                        words=merged_audio["words"],
-                        scene1_dur=merged_audio["scene1_dur"],
-                        scene2_dur=merged_audio["scene2_dur"],
-                        scene3_dur=merged_audio["scene3_dur"],
-                        broll_clip_paths=shared_broll_clips,
-                        product_gallery_urls=gallery_urls,
-                        cta_png_path=cards_info["cta_endcard_path"],
-                        language=ad_language,
-                    ),
-                )
-                render_res = json.loads(render_raw)
-
-                variant_el_chars = len(hv.hook_text) + (shared_el_chars / max(len(hooks), 1))
-                variant_el_usd = (variant_el_chars / 1000.0) * el_rate_1k
-                shared_share_usd = round(shared_broll_and_scene_usd / max(len(hooks), 1), 2)
-                var_actual_usd = round(
-                    float(hook_details.get("cost_usd") or 0.0) + shared_share_usd + variant_el_usd,
-                    2,
-                )
-
-                script_obj = AdScript(
-                    hook_type=hv.hook_type,
-                    hook_text=hv.hook_text,
-                    body_script=script_plan.shared_body_script,
-                    cta_text=script_plan.shared_cta_text,
-                    visual_instructions=script_plan.visual_instructions,
-                    language=ad_language,
+                return await _render_cached_or_new_variant(
+                    variant_index=idx,
+                    hv=hv,
+                    run_uid=run_uid,
+                    product_name_display=product_name_display,
+                    ad_language=ad_language,
                     quality_tier=quality_tier,
                     avatar_id=avatar_id,
                     avatar_name=avatar_preset["name"],
-                    voice_engine=f"ElevenLabs /with-timestamps ({QUALITY_TIERS[quality_tier]['elevenlabs_model']})",
-                    broll_source=broll_label,
-                    estimated_cost_usd=per_variant_est,
-                    actual_cost_usd=var_actual_usd,
-                    shared_cost_usd=shared_share_usd,
-                    status="completed",
-                    error=None,
-                    retryable=False,
-                    variant_index=idx,
-                    run_uid=run_uid,
-                    qa_gate=render_res.get("qa_gate") or {},
-                    video_url=render_res.get("web_url"),
-                    audio_url=merged_audio.get("web_url"),
-                ).model_dump()
-                return script_obj, hook_details
+                    composite_avatar_url=composite_avatar_url,
+                    primary_product_img=primary_product_img,
+                    gallery_urls=gallery_urls,
+                    shared_body_script=script_plan.shared_body_script,
+                    shared_cta_text=script_plan.shared_cta_text,
+                    visual_instructions=script_plan.visual_instructions,
+                    shared_body_seg=shared_body_seg,
+                    shared_cta_seg=shared_cta_seg,
+                    cards_info=cards_info,
+                    shared_broll_clips=shared_broll_clips,
+                    broll_label=broll_label,
+                    shared_cta_video_path=shared_cta_video_path,
+                    offer_badge_text=offer_badge_text,
+                    cache_dir=cache_dir,
+                    per_variant_lipsync_cap=per_variant_lipsync_cap,
+                    per_variant_est=per_variant_est,
+                    shared_share_usd=round(shared_total_usd / max(len(hooks), 1), 2),
+                    shared_el_chars=shared_el_chars,
+                    total_variants=len(hooks),
+                    progress_cb=lambda msg: progress_logs.append(f"Variant #{idx+1}: {msg}"),
+                )
             except CreativeBalanceError:
                 raise
             except Exception as var_exc:
@@ -797,6 +836,8 @@ class CreativeAgent(BaseAgent):
 
         processed_scripts: List[Dict[str, Any]] = []
         lipsync_records: List[Dict[str, Any]] = []
+        if cta_lipsync_details:
+            lipsync_records.append(cta_lipsync_details)
         for idx, r in enumerate(raw_variant_results):
             if isinstance(r, CreativeBalanceError):
                 raise r
@@ -838,7 +879,7 @@ class CreativeAgent(BaseAgent):
             quality_tier=quality_tier,
             lipsync_records=lipsync_records,
             broll_records=broll_clips_meta,
-            scene_gen_cost_usd=scene_gen_usd,
+            scene_gen_cost_usd=round(anchor_cost_usd + scene_gen_usd, 3),
             elevenlabs_char_count=total_el_chars,
         )
 
@@ -875,7 +916,7 @@ class CreativeAgent(BaseAgent):
                 "cta_endcard_url": cards_info["cta_endcard_url"],
                 "preflight_estimate": est_info,
                 "actual_cost_summary": actual_summary,
-                "scene_gen_count": scene_gen_cnt,
+                "scene_gen_count": scene_gen_cnt + (1 if anchor_cost_usd > 0 else 0),
                 "language": ad_language,
                 "quality_tier": quality_tier,
                 "director_report": director_report,
@@ -889,28 +930,39 @@ class CreativeAgent(BaseAgent):
         }
 
 
-async def retry_cached_creative_variant(run_uid: str, variant_index: int) -> Dict[str, Any]:
-    """
-    Re-build ONLY a single failed variant using the run's cached shared assets (B-Roll, Body/CTA audio, CTA card)
-    at $0 extra shared Fal cost, respecting the +25% per-variant retry budget cap.
-    """
-    cache_dir = AD_VIDEO_DIR / "cache" / run_uid
-    manifest_p = cache_dir / "manifest.json"
-    if not manifest_p.exists():
-        raise FileNotFoundError(f"Run cache manifest tapılmadı: {run_uid}")
-    m = json.loads(manifest_p.read_text(encoding="utf-8"))
-    hooks = m.get("hooks") or []
-    if variant_index < 0 or variant_index >= len(hooks):
-        raise IndexError(f"Yanlış variant indeksi: {variant_index}")
-
-    hv = HookVariant(**hooks[variant_index])
-    ad_language = m["ad_language"]
-    quality_tier = normalize_quality_tier(m["quality_tier"])
-    avatar_id = m["avatar_id"]
-    avatar_image_url = m["avatar_image_url"]
-    est_info = m.get("est_info") or {}
-    per_variant_lipsync_cap = float(est_info.get("per_variant_lipsync_cap_usd") or 0.5)
+async def _render_cached_or_new_variant(
+    *,
+    variant_index: int,
+    hv: HookVariant,
+    run_uid: str,
+    product_name_display: str,
+    ad_language: str,
+    quality_tier: str,
+    avatar_id: str,
+    avatar_name: str,
+    composite_avatar_url: str,
+    primary_product_img: str,
+    gallery_urls: List[str],
+    shared_body_script: str,
+    shared_cta_text: str,
+    visual_instructions: str,
+    shared_body_seg: Dict[str, Any],
+    shared_cta_seg: Dict[str, Any],
+    cards_info: Dict[str, Any],
+    shared_broll_clips: List[str],
+    broll_label: str,
+    shared_cta_video_path: Optional[str],
+    offer_badge_text: str,
+    cache_dir: Path,
+    per_variant_lipsync_cap: float,
+    per_variant_est: float,
+    shared_share_usd: float,
+    shared_el_chars: int,
+    total_variants: int,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
     loop = asyncio.get_running_loop()
+    el_rate_1k = ELEVENLABS_RATE_PER_1K_CHARS.get(QUALITY_TIERS[quality_tier]["elevenlabs_model"], 0.18)
 
     hook_seg = await CreativeAgent._tts_with_retry(
         text=hv.hook_text,
@@ -926,7 +978,7 @@ async def retry_cached_creative_variant(run_uid: str, variant_index: int) -> Dic
     hook_details = await loop.run_in_executor(
         None,
         lambda: generate_hook_lipsync_video(
-            avatar_image_url=avatar_image_url,
+            avatar_image_url=composite_avatar_url,
             hook_audio_path=hook_seg["file_path"],
             dest_video_path=lipsync_dest,
             quality_tier=quality_tier,
@@ -934,6 +986,7 @@ async def retry_cached_creative_variant(run_uid: str, variant_index: int) -> Dic
             cache_dir=cache_dir,
             cache_key=f"lipsync_v{variant_index+1}",
             max_fal_budget_usd=per_variant_lipsync_cap,
+            progress_cb=progress_cb,
             avatar_direction_prompt=hv.avatar_gesture_prompt,
         ),
     )
@@ -941,56 +994,60 @@ async def retry_cached_creative_variant(run_uid: str, variant_index: int) -> Dic
     merged_audio = await loop.run_in_executor(
         None,
         lambda: concat_audio_segments_with_words(
-            [hook_seg, m["shared_body_seg"], m["shared_cta_seg"]],
+            [hook_seg, shared_body_seg, shared_cta_seg],
             output_filename=f"ad_voice_master_{variant_index+1}_{run_uid}.mp3",
         ),
     )
 
     unique_video_filename = f"rendered_ugc_ad_{variant_index+1}_{run_uid}.mp4"
-    full_text = f"{hv.hook_text}. {m['shared_body_script']}. {m['shared_cta_text']}"
+    full_text = f"{hv.hook_text}. {shared_body_script}. {shared_cta_text}"
     render_raw = await loop.run_in_executor(
         None,
         lambda: render_ugc_commercial_ad(
-            product_image_url=m["primary_product_img"],
-            avatar_image_url=avatar_image_url,
+            product_image_url=primary_product_img,
+            avatar_image_url=composite_avatar_url,
             voiceover_path=merged_audio["file_path"],
             hook_text=hv.hook_text,
             full_script_text=full_text,
-            cta_text=m["shared_cta_text"],
+            cta_text=shared_cta_text,
             ugc_avatar_video_path=hook_details["file_path"],
             output_filename=unique_video_filename,
-            product_name=m["product_name_display"],
+            product_name=product_name_display,
             words=merged_audio["words"],
             scene1_dur=merged_audio["scene1_dur"],
             scene2_dur=merged_audio["scene2_dur"],
             scene3_dur=merged_audio["scene3_dur"],
-            broll_clip_paths=m["shared_broll_clips"],
-            product_gallery_urls=m["gallery_urls"],
-            cta_png_path=m["cards_info"]["cta_endcard_path"],
+            broll_clip_paths=shared_broll_clips,
+            product_gallery_urls=gallery_urls,
+            cta_png_path=cards_info["cta_endcard_path"],
             language=ad_language,
+            cta_avatar_video_path=shared_cta_video_path,
+            offer_badge_text=offer_badge_text,
         ),
     )
     render_res = json.loads(render_raw)
-    el_rate_1k = ELEVENLABS_RATE_PER_1K_CHARS.get(QUALITY_TIERS[quality_tier]["elevenlabs_model"], 0.12)
+
+    variant_el_chars = len(hv.hook_text) + (shared_el_chars / max(total_variants, 1))
+    variant_el_usd = (variant_el_chars / 1000.0) * el_rate_1k
     var_actual_usd = round(
-        float(hook_details.get("cost_usd") or 0.0) + (len(hv.hook_text) / 1000.0) * el_rate_1k,
+        float(hook_details.get("cost_usd") or 0.0) + shared_share_usd + variant_el_usd,
         2,
     )
-    return AdScript(
+    script_obj = AdScript(
         hook_type=hv.hook_type,
         hook_text=hv.hook_text,
-        body_script=m["shared_body_script"],
-        cta_text=m["shared_cta_text"],
-        visual_instructions=m.get("visual_instructions") or "",
+        body_script=shared_body_script,
+        cta_text=shared_cta_text,
+        visual_instructions=visual_instructions,
         language=ad_language,
         quality_tier=quality_tier,
         avatar_id=avatar_id,
-        avatar_name=m.get("avatar_name"),
+        avatar_name=avatar_name,
         voice_engine=f"ElevenLabs /with-timestamps ({QUALITY_TIERS[quality_tier]['elevenlabs_model']})",
-        broll_source=m.get("broll_label"),
-        estimated_cost_usd=round(float(est_info.get("estimated_cost_usd") or 0.0) / max(len(hooks), 1), 2),
+        broll_source=broll_label,
+        estimated_cost_usd=per_variant_est,
         actual_cost_usd=var_actual_usd,
-        shared_cost_usd=0.0,
+        shared_cost_usd=shared_share_usd,
         status="completed",
         error=None,
         retryable=False,
@@ -1000,6 +1057,56 @@ async def retry_cached_creative_variant(run_uid: str, variant_index: int) -> Dic
         video_url=render_res.get("web_url"),
         audio_url=merged_audio.get("web_url"),
     ).model_dump()
+    return script_obj, hook_details
+
+
+async def retry_cached_creative_variant(run_uid: str, variant_index: int) -> Dict[str, Any]:
+    """
+    Re-build ONLY a single failed variant using the run's cached shared assets
+    (Anchor keyframe, Live CTA Outro, B-Roll, Body/CTA audio) at $0 extra shared Fal cost.
+    """
+    cache_dir = AD_VIDEO_DIR / "cache" / run_uid
+    manifest_p = cache_dir / "manifest.json"
+    if not manifest_p.exists():
+        raise FileNotFoundError(f"Run cache manifest tapılmadı: {run_uid}")
+    m = json.loads(manifest_p.read_text(encoding="utf-8"))
+    hooks = m.get("hooks") or []
+    if variant_index < 0 or variant_index >= len(hooks):
+        raise IndexError(f"Yanlış variant indeksi: {variant_index}")
+
+    hv = HookVariant(**hooks[variant_index])
+    est_info = m.get("est_info") or {}
+    quality_tier = normalize_quality_tier(m["quality_tier"])
+    script_obj, _ = await _render_cached_or_new_variant(
+        variant_index=variant_index,
+        hv=hv,
+        run_uid=run_uid,
+        product_name_display=m["product_name_display"],
+        ad_language=m["ad_language"],
+        quality_tier=quality_tier,
+        avatar_id=m["avatar_id"],
+        avatar_name=m.get("avatar_name") or "",
+        composite_avatar_url=m.get("composite_avatar_url") or m["avatar_image_url"],
+        primary_product_img=m["primary_product_img"],
+        gallery_urls=m["gallery_urls"],
+        shared_body_script=m["shared_body_script"],
+        shared_cta_text=m["shared_cta_text"],
+        visual_instructions=m.get("visual_instructions") or "",
+        shared_body_seg=m["shared_body_seg"],
+        shared_cta_seg=m["shared_cta_seg"],
+        cards_info=m["cards_info"],
+        shared_broll_clips=m["shared_broll_clips"],
+        broll_label=m.get("broll_label") or "",
+        shared_cta_video_path=m.get("shared_cta_video_path"),
+        offer_badge_text=m.get("offer_badge_text") or "",
+        cache_dir=cache_dir,
+        per_variant_lipsync_cap=float(est_info.get("per_variant_lipsync_cap_usd") or 0.5),
+        per_variant_est=round(float(est_info.get("estimated_cost_usd") or 0.0) / max(len(hooks), 1), 2),
+        shared_share_usd=0.0,
+        shared_el_chars=0,
+        total_variants=len(hooks),
+    )
+    return script_obj
 
 
 def create_creative_node(

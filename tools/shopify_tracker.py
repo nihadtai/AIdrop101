@@ -49,7 +49,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from tools import radar_history
+from tools import radar_history, shopify_store_validator
 from tools.radar_common import (
     PoliteSession,
     RadarSignal,
@@ -133,8 +133,8 @@ def fetch_store(domain: str, http: PoliteSession, cfg: Dict[str, Any]) -> Dict[s
         return result
 
     # brand shops rate-limit the second request, so by default it is made for dropship stores only
-    dropship = {str(d).lower().strip() for d in cfg.get("dropship_stores") or []}
-    if cfg.get("try_best_selling_rank", True) or domain.lower().strip() in dropship:
+    dropship = {shopify_store_validator.normalise_domain(d) for d in cfg.get("dropship_stores") or []}
+    if cfg.get("try_best_selling_rank", True) or shopify_store_validator.normalise_domain(domain) in dropship:
         try:
             r = http.get(
                 f"https://{domain}/collections/all/products.json?limit=50&sort_by=best-selling"
@@ -249,8 +249,15 @@ def run_scan(stores: Optional[List[str]] = None, category: Optional[str] = None,
     """
     cfg = {**DEFAULTS, **load_radar_config().get("shopify", {})}
 
+    # Stores found in the Meta Ad Library join their category lists as dropship stores
+    discovered = shopify_store_validator.discovered_categories()
+    cfg["dropship_stores"] = sorted(shopify_store_validator.dropship_domains(cfg))
+    categories_cfg = {name: list(st) for name, st in (cfg.get("categories") or {}).items()}
+    for domain, cat_name in discovered.items():
+        if cat_name in categories_cfg and domain not in categories_cfg[cat_name]:
+            categories_cfg[cat_name].append(domain)
+
     # Domain to category mapping
-    categories_cfg = cfg.get("categories", {})
     domain_to_category: Dict[str, str] = {}
     for cat_name, cat_stores in categories_cfg.items():
         for st in cat_stores:
@@ -261,7 +268,7 @@ def run_scan(stores: Optional[List[str]] = None, category: Optional[str] = None,
     elif category and category.lower() != "all" and category.lower() in categories_cfg:
         selected_stores = categories_cfg[category.lower()]
     else:
-        selected_stores = cfg["stores"]
+        selected_stores = list(cfg["stores"]) + [d for d in discovered if d not in cfg["stores"]]
 
     started = utc_now_iso()
     http = PoliteSession(

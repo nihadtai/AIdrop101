@@ -1705,6 +1705,34 @@ class StoreBuilderAgent(BaseAgent):
         ds_rules = "\n".join(f"  - {g}" for g in design_system.get("guidelines", []))
         delivery_days_for_prompt = str(product.get("delivery_days") or "6-10 Business Days")
 
+        # Resolve canonical brand identity & colors so Agent 4 static ads match Agent 3 storefront 1-to-1
+        raw_en_title = str(product.get("english_name") or product.get("name") or "Apex").strip()
+        resolved_brand_name = str(
+            store_config.get("brand_name")
+            or brand.get("brand_name")
+            or brand.get("name")
+            or (raw_en_title.split()[0] if raw_en_title.split() else "Apex") + "Labs"
+        ).strip()
+        brand["brand_name"] = resolved_brand_name
+        brand["name"] = resolved_brand_name
+        brand["color_palette"] = {
+            "primary": ds_colors.get("primary"),
+            "accent": ds_colors.get("accent"),
+            "background": ds_colors.get("background"),
+            "color_mode": design_system.get("color_mode"),
+        }
+        if store_config.get("logo_url") and not brand.get("logo_url"):
+            brand["logo_url"] = store_config["logo_url"]
+
+        live_store_url = f"/store/{binding_sku}" if binding_sku else "/api/preview/wordpress"
+        market_research_excerpt = str(state.get("market_research_report") or "").strip()[:1600]
+        market_intel_block = (
+            f"VERIFIED MARKET & AUDIENCE INTELLIGENCE (address key pain points & buyer objections in AIDA/FAQs):\n"
+            f"{market_research_excerpt}\n\n"
+            if market_research_excerpt
+            else ""
+        )
+
         try:
             prompt = (
                 f"Create high-converting Global US/EU English Direct-To-Consumer (DTC) storefront copy for the following winning product and UI/UX Pro Max design system:\n\n"
@@ -1712,6 +1740,7 @@ class StoreBuilderAgent(BaseAgent):
                 f"Brand Identity: {json.dumps(brand, ensure_ascii=False)}\n"
                 f"Unit Economics (USD): {json.dumps(economics, ensure_ascii=False)}\n"
                 f"Tracked Shipping Estimate: {delivery_days_for_prompt}\n\n"
+                f"{market_intel_block}"
                 f"UI/UX PRO MAX DESIGN CONTEXT:\n"
                 f"- Niche Category: {design_system.get('category')} ({design_system.get('color_mode')} mode)\n"
                 f"- Selected Style: {ds_style.get('name')} ({ds_colors.get('notes', '')})\n"
@@ -1761,7 +1790,7 @@ class StoreBuilderAgent(BaseAgent):
 
             log_msg = (
                 f"✅ 3-cü Agent (UI/UX Pro Max Global DTC): '{copy_dict.get('product_title')}' mağazası yaradıldı | "
-                f"SKU: {binding_sku or 'N/A'} | Qalereya: {len(product.get('gallery_images') or [1])} şəkil | "
+                f"SKU: {binding_sku or 'N/A'} | URL: {live_store_url} | Qalereya: {len(product.get('gallery_images') or [1])} şəkil | "
                 f"Stil: {ds_style.get('name')} ({design_system.get('color_mode')}) | "
                 f"UX Audit: {audit['score']}/100 ({'PASS' if audit['passed'] else ', '.join(audit['issues'])})"
             )
@@ -1770,7 +1799,7 @@ class StoreBuilderAgent(BaseAgent):
             return {
                 "store": {
                     "platform": "wordpress",
-                    "store_url": "https://mystore.com/landing-page",
+                    "store_url": live_store_url,
                     "status": "ready",
                     "binding_sku": binding_sku,
                     "sourcing_channel": sourcing_channel,
@@ -1782,6 +1811,8 @@ class StoreBuilderAgent(BaseAgent):
                     "ux_audit": audit,
                     "wordpress_landing_page_html": landing_html,
                 },
+                "brand": brand,
+                "brand_identity": brand,
                 "selected_product": product,
                 "store_copy": copy_dict,
                 "wordpress_landing_page_html": landing_html,
@@ -1822,6 +1853,7 @@ class StoreBuilderAgent(BaseAgent):
             return {
                 "store": {
                     "platform": "wordpress",
+                    "store_url": live_store_url,
                     "status": "ready",
                     "binding_sku": binding_sku,
                     "sourcing_channel": sourcing_channel,
@@ -1833,6 +1865,8 @@ class StoreBuilderAgent(BaseAgent):
                     "ux_audit": audit,
                     "wordpress_landing_page_html": landing_html,
                 },
+                "brand": brand,
+                "brand_identity": brand,
                 "selected_product": product,
                 "store_copy": fallback_copy,
                 "wordpress_landing_page_html": landing_html,

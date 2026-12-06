@@ -64,7 +64,12 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -79,28 +84,113 @@ ad_video_dir = PROJECT_ROOT / "ad_video"
 ad_video_dir.mkdir(parents=True, exist_ok=True)
 app.mount("/ad_video", StaticFiles(directory=str(ad_video_dir)), name="ad_video")
 
-# ══════════════════════════════ Global State ═══════════════════════════════════
+# Multi-tenant SaaS auth, quotas & encrypted workspace integrations
+from saas_routes import router as saas_router
+from saas_security import decode_jwt_token, extract_token_from_request
+from saas_db import persist_pipeline_snapshot
 
-pipeline_state: Dict[str, Any] = {
-    "is_running": False,
-    "current_phase": "",
-    "current_stage": "",       # for pipeline progress visualization
-    "status": "idle",          # idle | running | pending_approval | completed | error
-    "pending_approval": None,  # {step, message} when waiting for human decision
-    "message": "",             # approval message text
-    "results": {},             # final state snapshot
-    "logs": [],                # list of log strings
-    "error": None,
-    "started_at": None,
-    "completed_at": None,
-}
+app.include_router(saas_router)
+HEAVY_RENDER_SEMAPHORE = asyncio.Semaphore(2)
 
-# ── Synchronization primitives ──
-approval_event = asyncio.Event()
+# ══════════════════════════════ Multi-User Session Manager ══════════════════════
+
+from dataclasses import dataclass, field
+from langgraph.checkpoint.memory import MemorySaver
+
+
+def _empty_pipeline_state() -> Dict[str, Any]:
+    return {
+        "is_running": False,
+        "current_phase": "",
+        "current_stage": "",       # for pipeline progress visualization
+        "status": "idle",          # idle | running | pending_approval | completed | error | aborted
+        "pending_approval": None,  # {step, message} when waiting for human decision
+        "message": "",             # approval message text
+        "results": {},             # final state snapshot
+        "logs": [],                # list of log dicts
+        "error": None,
+        "started_at": None,
+        "completed_at": None,
+    }
+
+
+@dataclass
+class PipelineSession:
+    session_id: str
+    state: Dict[str, Any] = field(default_factory=_empty_pipeline_state)
+    approval_event: asyncio.Event = field(default_factory=asyncio.Event)
+    approval_decision: Optional[Any] = None
+    abort_pipeline: bool = False
+    current_pipeline_task: Optional[asyncio.Task] = None
+    log_queues: List[asyncio.Queue] = field(default_factory=list)
+    checkpointer: Any = field(default_factory=MemorySaver)
+
+    def add_log(self, msg: str, level: str = "info") -> None:
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        log_entry = {
+            "timestamp": timestamp,
+            "message": msg,
+            "level": level,
+        }
+        self.state["logs"].append(log_entry)
+        logger.info(f"[{timestamp}] [{self.session_id}] {msg}")
+        for q in list(self.log_queues):
+            try:
+                q.put_nowait(json.dumps(log_entry, ensure_ascii=False))
+            except asyncio.QueueFull:
+                pass
+
+
+class PipelineSessionManager:
+    """Manages isolated pipeline states, approvals, SSE queues, and tasks per user/tenant."""
+
+    def __init__(self) -> None:
+        self._sessions: Dict[str, PipelineSession] = {}
+
+    def get_session(self, session_id: Optional[str] = None) -> PipelineSession:
+        key = (session_id or "default_user").strip() or "default_user"
+        if key not in self._sessions:
+            self._sessions[key] = PipelineSession(session_id=key)
+        return self._sessions[key]
+
+    def resolve(
+        self,
+        request: Optional[Request] = None,
+        user_id: Optional[str] = None,
+        thread_id: Optional[str] = None,
+    ) -> PipelineSession:
+        cand = (user_id or "").strip()
+        if not cand and request is not None:
+            token = extract_token_from_request(request)
+            if token:
+                claims = decode_jwt_token(token)
+                if claims and claims.get("tenant_id"):
+                    cand = str(claims["tenant_id"]).strip()
+        if not cand and request is not None:
+            cand = (
+                request.headers.get("X-User-Id")
+                or request.query_params.get("user_id")
+                or request.query_params.get("thread_id")
+                or ""
+            ).strip()
+        if not cand and thread_id and thread_id != "web_run_1":
+            cand = thread_id.strip()
+        return self.get_session(cand or "default_user")
+
+    def active_count(self) -> int:
+        return sum(1 for s in self._sessions.values() if s.state.get("is_running"))
+
+    def all_sessions(self) -> List[PipelineSession]:
+        return list(self._sessions.values())
+
+
+session_manager = PipelineSessionManager()
+_default_session = session_manager.get_session("default_user")
+# Backward-compatible aliases referencing default_user session in place
+pipeline_state: Dict[str, Any] = _default_session.state
+log_queues: List[asyncio.Queue] = _default_session.log_queues
+approval_event: asyncio.Event = _default_session.approval_event
 approval_decision: Optional[Any] = None
-abort_pipeline: bool = False
-current_pipeline_task: Optional[asyncio.Task] = None
-log_queues: List[asyncio.Queue] = []
 
 # ── Phase → stage name mapping for the frontend progress bar ──
 PHASE_TO_STAGE = {
@@ -125,22 +215,9 @@ PHASE_TO_STAGE = {
 }
 
 
-def _add_log(msg: str, level: str = "info"):
-    """Append a log entry and broadcast to all SSE listeners."""
-    timestamp = datetime.now().strftime("%H:%M:%S")
-    log_entry = {
-        "timestamp": timestamp,
-        "message": msg,
-        "level": level,
-    }
-    pipeline_state["logs"].append(log_entry)
-    logger.info(f"[{timestamp}] {msg}")
-    # Push to all SSE queues
-    for q in log_queues:
-        try:
-            q.put_nowait(json.dumps(log_entry, ensure_ascii=False))
-        except asyncio.QueueFull:
-            pass
+def _add_log(msg: str, level: str = "info", session: Optional[PipelineSession] = None):
+    """Append a log entry to the target session and broadcast to its SSE listeners."""
+    (session or _default_session).add_log(msg, level)
 
 
 # ══════════════════════════════ Request Models ════════════════════════════════
@@ -156,8 +233,11 @@ class StartRequest(BaseModel):
 
 class ApproveRequest(BaseModel):
     decision: str  # "approved", "rejected", "add_another_product", etc.
+    user_id: Optional[str] = None
     manual_link: Optional[str] = None
     backup_link: Optional[str] = None
+    manual_cost_usd: Optional[float] = None
+    manual_price_cny: Optional[float] = None
     auto_failover: Optional[bool] = True
     video_url_1: Optional[str] = None
     video_url_2: Optional[str] = None
@@ -205,17 +285,22 @@ async def _run_pipeline_task(
     auto_approve: bool,
     category: str = "all",
     user_id: str = "default_user",
+    target_country: str = "US",
 ):
     """
-    Run the full LangGraph pipeline as a background task.
-    Handles human-in-the-loop interrupts via asyncio.Event.
+    Run the full LangGraph pipeline as a background task isolated inside `PipelineSession`.
+    Handles human-in-the-loop interrupts via session.approval_event.
     """
-    global approval_decision, abort_pipeline
+    session = session_manager.get_session(user_id)
+    s_state = session.state
 
     try:
-        abort_pipeline = False
-        # Reset state
-        pipeline_state.update({
+        session.abort_pipeline = False
+        session.approval_decision = None
+        if session is _default_session:
+            global approval_decision
+            approval_decision = None
+        s_state.update({
             "is_running": True,
             "status": "running",
             "current_phase": "product_research",
@@ -229,36 +314,39 @@ async def _run_pipeline_task(
             "completed_at": None,
         })
 
-        _add_log(f"🚀 Pipeline başladılır — Model: {model}, Kateqoriya: {category}, User: {user_id}", "info")
+        _add_log(f"🚀 Pipeline başladılır — Model: {model}, Kateqoriya: {category}, User: {user_id}", "info", session=session)
 
         # ── Initialize Gemini client ──
         settings = get_settings()
         try:
             client = create_gemini_client(settings)
-            _add_log("✅ Gemini client yaradıldı", "success")
+            _add_log("✅ Gemini client yaradıldı", "success", session=session)
         except Exception as e:
-            _add_log(f"❌ Gemini client xətası: {e}", "error")
-            pipeline_state["error"] = str(e)
-            pipeline_state["status"] = "error"
+            _add_log(f"❌ Gemini client xətası: {e}", "error", session=session)
+            s_state["error"] = str(e)
+            s_state["status"] = "error"
             return
 
         # ── Build tools and pipeline ──
         tools_map = build_tools_map()
-        _add_log(f"✅ {sum(len(v) for v in tools_map.values())} alət yükləndi", "success")
+        _add_log(f"✅ {sum(len(v) for v in tools_map.values())} alət yükləndi", "success", session=session)
 
         compiled_app = build_pipeline(
             client=client,
             model=model,
             tools_map=tools_map,
             settings=settings,
+            checkpointer=session.checkpointer,
         )
-        _add_log("✅ Pipeline qrafı kompilyasiya edildi", "success")
+        _add_log("✅ Pipeline qrafı kompilyasiya edildi", "success", session=session)
 
         # ── Run pipeline with interrupt handling ──
-        config = {"configurable": {"thread_id": thread_id}}
+        eff_thread_id = f"{session.session_id}::{thread_id}" if "::" not in thread_id else thread_id
+        config = {"configurable": {"thread_id": eff_thread_id}}
         initial_state = make_initial_state()
         initial_state["category"] = category
-        initial_state["user_id"] = (user_id or "default_user").strip() or "default_user"
+        initial_state["target_country"] = (target_country or "US").strip().upper() or "US"
+        initial_state["user_id"] = session.session_id
         current_input: Any = initial_state
 
         while True:
@@ -268,10 +356,10 @@ async def _run_pipeline_task(
                 async for event in compiled_app.astream(
                     current_input, config, stream_mode="updates"
                 ):
-                    if abort_pipeline:
-                        _add_log("🛑 Proses səhifə yenilənməsinə görə dayandırıldı", "warn")
-                        raise Exception("Pipeline aborted by page reload.")
-                        
+                    if session.abort_pipeline:
+                        _add_log("🛑 Proses istifadəçi sorğusu ilə dayandırıldı", "warn", session=session)
+                        raise asyncio.CancelledError("Pipeline aborted.")
+
                     for node_name, update in event.items():
                         if node_name == "__interrupt__":
                             interrupted = True
@@ -284,9 +372,9 @@ async def _run_pipeline_task(
                                     msg = val.get("message", "")
                                     step = val.get("step", "product_approval")
                                     product = val.get("product")
-                                    products = val.get("products")  # 3-product list
+                                    products = val.get("products")
                                     supplier = val.get("supplier")
-                                    suppliers = val.get("suppliers")  # Top-3 supplier list
+                                    suppliers = val.get("suppliers")
                                     unit_economics = val.get("unit_economics")
                                     store = val.get("store")
                                     creatives = val.get("creatives")
@@ -344,7 +432,7 @@ async def _run_pipeline_task(
                                     except Exception:
                                         pass
 
-                                # Safety net for supplier_approval: grab Top-6 suppliers (AliExpress DS + CJ) from state
+                                # Safety net for supplier_approval: grab Top-6 suppliers from state
                                 if step == "supplier_approval" and not suppliers:
                                     try:
                                         snap = await compiled_app.aget_state(config)
@@ -354,7 +442,7 @@ async def _run_pipeline_task(
                                                 supplier = snap.values.get("selected_supplier")
                                     except Exception:
                                         pass
-                                
+
                                 # Safety net for store_config_approval
                                 if step == "store_config_approval":
                                     try:
@@ -422,7 +510,7 @@ async def _run_pipeline_task(
                                     except Exception:
                                         pass
 
-                                # Safety net for creatives_approval (Agent 4 + Agent 5 parallel)
+                                # Safety net for creatives_approval
                                 if step == "creatives_approval":
                                     try:
                                         snap = await compiled_app.aget_state(config)
@@ -446,9 +534,9 @@ async def _run_pipeline_task(
                                     except Exception:
                                         pass
 
-                                _add_log(f"⏸️ Təsdiq gözlənilir: {step}", "warn")
+                                _add_log(f"⏸️ Təsdiq gözlənilir: {step}", "warn", session=session)
 
-                                pipeline_state.update({
+                                s_state.update({
                                     "status": "pending_approval",
                                     "pending_approval": {
                                         "step": step,
@@ -481,22 +569,19 @@ async def _run_pipeline_task(
                                 })
 
                             if auto_approve:
-                                _add_log("🤖 Avtomatik təsdiq edildi", "success")
+                                _add_log("🤖 Avtomatik təsdiq edildi", "success", session=session)
                                 current_input = Command(resume="approved")
                             else:
-                                # Wait for human decision via /api/pipeline/approve
-                                approval_event.clear()
-                                await approval_event.wait()
+                                session.approval_event.clear()
+                                await session.approval_event.wait()
 
-                                decision = approval_decision or "approved"
-                                if decision == "abort":
-                                    _add_log("🛑 Proses səhifə yenilənməsinə görə dayandırıldı", "warn")
-                                    raise Exception("Pipeline aborted by page reload.")
-                                
-                                _add_log(
-                                    f"👤 İnsan qərarı: {decision}", "info"
-                                )
-                                pipeline_state.update({
+                                decision = session.approval_decision or "approved"
+                                if decision == "abort" or session.abort_pipeline:
+                                    _add_log("🛑 Proses istifadəçi sorğusu ilə dayandırıldı", "warn", session=session)
+                                    raise asyncio.CancelledError("Pipeline aborted.")
+
+                                _add_log(f"👤 İnsan qərarı: {decision}", "info", session=session)
+                                s_state.update({
                                     "status": "running",
                                     "pending_approval": None,
                                     "message": "",
@@ -507,48 +592,48 @@ async def _run_pipeline_task(
                         else:
                             # Normal node completion
                             stage = PHASE_TO_STAGE.get(node_name, "")
-                            pipeline_state.update({
+                            s_state.update({
                                 "current_phase": node_name,
                                 "current_stage": stage,
                             })
 
                             if node_name == "reset_product_cycle":
-                                preserved_catalog = pipeline_state.get("results", {}).get("winning_catalog", [])
-                                pipeline_state["results"] = {"winning_catalog": preserved_catalog}
+                                preserved_catalog = s_state.get("results", {}).get("winning_catalog", [])
+                                s_state["results"] = {"winning_catalog": preserved_catalog}
 
                             if isinstance(update, dict):
                                 if "winning_catalog" in update:
-                                    pipeline_state["results"]["winning_catalog"] = update["winning_catalog"]
+                                    s_state["results"]["winning_catalog"] = update["winning_catalog"]
                                 if "market_research_report" in update and update["market_research_report"] is not None:
-                                    pipeline_state["results"]["market_research_report"] = update["market_research_report"]
+                                    s_state["results"]["market_research_report"] = update["market_research_report"]
                                 if "selected_product" in update and update["selected_product"] is not None:
-                                    pipeline_state["results"]["product"] = update["selected_product"]
+                                    s_state["results"]["product"] = update["selected_product"]
                                 if "selected_supplier" in update and update["selected_supplier"] is not None:
                                     ss = update["selected_supplier"]
-                                    ue = update.get("unit_economics") or pipeline_state["results"].get("supplier", {}).get("unit_economics")
-                                    pipeline_state["results"]["supplier"] = {**(ss or {}), "unit_economics": ue}
+                                    ue = update.get("unit_economics") or s_state["results"].get("supplier", {}).get("unit_economics")
+                                    s_state["results"]["supplier"] = {**(ss or {}), "unit_economics": ue}
                                 if "suppliers" in update and update["suppliers"]:
-                                    pipeline_state["results"]["suppliers"] = update["suppliers"][:6]
+                                    s_state["results"]["suppliers"] = update["suppliers"][:6]
                                 if "bound_sourcing" in update and update["bound_sourcing"] is not None:
-                                    pipeline_state["results"]["bound_sourcing"] = update["bound_sourcing"]
+                                    s_state["results"]["bound_sourcing"] = update["bound_sourcing"]
                                 if "binding_sku" in update and update["binding_sku"]:
-                                    pipeline_state["results"]["binding_sku"] = update["binding_sku"]
+                                    s_state["results"]["binding_sku"] = update["binding_sku"]
                                 if "store" in update and update["store"] is not None:
-                                    pipeline_state["results"]["store"] = update["store"]
+                                    s_state["results"]["store"] = update["store"]
                                 if "creatives" in update and update["creatives"]:
-                                    pipeline_state["results"]["creative"] = update["creatives"]
+                                    s_state["results"]["creative"] = update["creatives"]
                                 if "creative_assets" in update and update["creative_assets"]:
-                                    pipeline_state["results"]["creative_assets"] = update["creative_assets"]
+                                    s_state["results"]["creative_assets"] = update["creative_assets"]
                                 if "ad_campaigns" in update and update["ad_campaigns"]:
-                                    pipeline_state["results"]["ads"] = update["ad_campaigns"]
+                                    s_state["results"]["ads"] = update["ad_campaigns"]
                                 if "brand" in update and update["brand"] is not None:
-                                    pipeline_state["results"]["brand"] = update["brand"]
+                                    s_state["results"]["brand"] = update["brand"]
                                 if "social_media" in update and update["social_media"] is not None:
-                                    pipeline_state["results"]["social_media"] = update["social_media"]
+                                    s_state["results"]["social_media"] = update["social_media"]
                                 if "content_plan" in update and update["content_plan"]:
-                                    pipeline_state["results"]["content_plan"] = update["content_plan"]
-                                if "unit_economics" in update and update["unit_economics"] is not None and "supplier" in pipeline_state["results"]:
-                                    pipeline_state["results"]["supplier"]["unit_economics"] = update["unit_economics"]
+                                    s_state["results"]["content_plan"] = update["content_plan"]
+                                if "unit_economics" in update and update["unit_economics"] is not None and "supplier" in s_state["results"]:
+                                    s_state["results"]["supplier"]["unit_economics"] = update["unit_economics"]
 
                             node_labels = {
                                 "reset_product_cycle": "Yeni Məhsul Dövrü Üçün State Təmizləndi",
@@ -565,20 +650,20 @@ async def _run_pipeline_task(
                                 "monitoring": "Monitorinq",
                             }
                             friendly_name = node_labels.get(node_name, node_name)
-                            _add_log(
-                                f"✅ {friendly_name} tamamlandı", "success"
-                            )
+                            _add_log(f"✅ {friendly_name} tamamlandı", "success", session=session)
 
                     if interrupted:
                         break
 
+            except asyncio.CancelledError:
+                raise
             except Exception as stream_err:
                 import traceback
                 tb = traceback.format_exc()
                 logger.error(f"Stream error traceback:\n{tb}")
-                _add_log(f"❌ Stream xətası: {stream_err}", "error")
-                pipeline_state["error"] = str(stream_err)
-                pipeline_state["status"] = "error"
+                _add_log(f"❌ Stream xətası: {stream_err}", "error", session=session)
+                s_state["error"] = str(stream_err)
+                s_state["status"] = "error"
                 break
 
             if not interrupted:
@@ -589,7 +674,6 @@ async def _run_pipeline_task(
             snapshot = await compiled_app.aget_state(config)
             final_state = snapshot.values if hasattr(snapshot, "values") else {}
 
-            # Serialize results for JSON
             results = {}
             wc = final_state.get("winning_catalog")
             if isinstance(wc, list) and wc:
@@ -644,31 +728,34 @@ async def _run_pipeline_task(
                     "postiz": final_state.get("postiz", {}),
                 }
 
-            pipeline_state["results"] = results
+            s_state["results"] = results
 
         except Exception as state_err:
-            _add_log(f"⚠️ Final state oxunarkən xəta: {state_err}", "warn")
+            _add_log(f"⚠️ Final state oxunarkən xəta: {state_err}", "warn", session=session)
 
-        if not pipeline_state.get("error"):
-            pipeline_state["status"] = "completed"
-            pipeline_state["current_stage"] = "monitoring"
-            _add_log("🏁 Pipeline uğurla tamamlandı!", "success")
+        if not s_state.get("error"):
+            s_state["status"] = "completed"
+            s_state["current_stage"] = "monitoring"
+            _add_log("🏁 Pipeline uğurla tamamlandı!", "success", session=session)
         else:
-            pipeline_state["status"] = "error"
-            _add_log("❌ Pipeline xəta ilə dayandı", "error")
+            s_state["status"] = "error"
+            _add_log("❌ Pipeline xəta ilə dayandı", "error", session=session)
 
     except asyncio.CancelledError:
-        logger.info("Pipeline task cancelled by user reset.")
-        _add_log("🛑 Pipeline prosesi tam dayandırıldı", "warn")
+        logger.info(f"[{session.session_id}] Pipeline task cancelled cleanly.")
+        if s_state.get("status") not in ("idle", "aborted"):
+            s_state["status"] = "aborted"
+        s_state["pending_approval"] = None
+        _add_log("🛑 Pipeline prosesi tam dayandırıldı", "warn", session=session)
     except Exception as e:
         logger.error(f"Pipeline xətası: {e}", exc_info=True)
-        pipeline_state["error"] = str(e)
-        pipeline_state["status"] = "error"
-        _add_log(f"💥 Gözlənilməz xəta: {e}", "error")
+        s_state["error"] = str(e)
+        s_state["status"] = "error"
+        _add_log(f"💥 Gözlənilməz xəta: {e}", "error", session=session)
 
     finally:
-        pipeline_state["is_running"] = False
-        pipeline_state["completed_at"] = datetime.now().isoformat()
+        s_state["is_running"] = False
+        s_state["completed_at"] = datetime.now().isoformat()
 
 
 # ══════════════════════════════ API Endpoints ═════════════════════════════════
@@ -693,32 +780,20 @@ async def serve_robots():
 
 
 @app.get("/app", response_class=HTMLResponse)
-async def serve_dashboard(reset: bool = False):
+async def serve_dashboard(request: Request, reset: bool = False, user_id: Optional[str] = None):
     """Serve the HTML dashboard. Preserves running state unless explicit reset is requested."""
-    global approval_decision, abort_pipeline
-    
     if reset:
-        if pipeline_state["is_running"]:
-            abort_pipeline = True
-            if not approval_event.is_set():
-                approval_decision = "abort"
-                approval_event.set()
-                
-        pipeline_state.clear()
-        pipeline_state.update({
-            "is_running": False,
-            "status": "idle",
-            "current_phase": "",
-            "current_stage": "",
-            "pending_approval": None,
-            "message": "",
-            "results": {},
-            "logs": [],
-            "error": None,
-            "started_at": None,
-            "completed_at": None,
-        })
-    
+        session = session_manager.resolve(request=request, user_id=user_id)
+        if session.state.get("is_running"):
+            session.abort_pipeline = True
+            if not session.approval_event.is_set():
+                session.approval_decision = "abort"
+                session.approval_event.set()
+            if session.current_pipeline_task and not session.current_pipeline_task.done():
+                session.current_pipeline_task.cancel()
+        session.state.clear()
+        session.state.update(_empty_pipeline_state())
+
     html_path = PROJECT_ROOT / "templates" / "dashboard.html"
     if not html_path.exists():
         return HTMLResponse(
@@ -730,51 +805,74 @@ async def serve_dashboard(reset: bool = False):
 
 
 @app.post("/api/pipeline/start")
-async def start_pipeline(req: StartRequest):
-    """Start a new pipeline run in the background."""
-    global current_pipeline_task
-    if pipeline_state["is_running"]:
+async def start_pipeline(req: StartRequest, request: Request):
+    """Start a new pipeline run isolated to this user's PipelineSession."""
+    effective_user_id = (
+        (req.user_id if req.user_id and req.user_id != "default_user" else None)
+        or request.headers.get("X-User-Id")
+        or (req.thread_id if req.thread_id and req.thread_id != "web_run_1" else None)
+        or "default_user"
+    ).strip() or "default_user"
+
+    session = session_manager.get_session(effective_user_id)
+    if session.state.get("is_running"):
         raise HTTPException(
             status_code=400,
             detail="Pipeline artıq işləyir. Tamamlanmasını gözləyin.",
         )
 
-    effective_user_id = (req.user_id or req.thread_id or "default_user").strip() or "default_user"
-    current_pipeline_task = asyncio.create_task(
-        _run_pipeline_task(req.model, req.thread_id, req.auto_approve, req.category, effective_user_id)
+    session.current_pipeline_task = asyncio.create_task(
+        _run_pipeline_task(
+            req.model,
+            req.thread_id,
+            req.auto_approve,
+            req.category,
+            effective_user_id,
+            req.target_country,
+        )
     )
-    return {"message": "Pipeline başladıldı", "thread_id": req.thread_id, "user_id": effective_user_id}
+    return {
+        "message": "Pipeline başladıldı",
+        "thread_id": req.thread_id,
+        "user_id": effective_user_id,
+    }
+
+
+def _cancel_session_task(session: PipelineSession) -> None:
+    session.abort_pipeline = True
+    if not session.approval_event.is_set():
+        session.approval_decision = "abort"
+        if session is _default_session:
+            global approval_decision
+            approval_decision = "abort"
+        session.approval_event.set()
+    if session.current_pipeline_task and not session.current_pipeline_task.done():
+        session.current_pipeline_task.cancel()
+    session.current_pipeline_task = None
+
+
+@app.post("/api/pipeline/abort")
+async def abort_pipeline_endpoint(request: Request, user_id: Optional[str] = None, thread_id: Optional[str] = None):
+    """Immediately abort the caller's running pipeline background task without wiping logs."""
+    session = session_manager.resolve(request=request, user_id=user_id, thread_id=thread_id)
+    was_running = bool(session.state.get("is_running"))
+    _cancel_session_task(session)
+    session.state["is_running"] = False
+    session.state["status"] = "aborted"
+    session.state["pending_approval"] = None
+    _add_log("🛑 Pipeline istifadəçi tərəfindən dərhal dayandırıldı.", "warn", session=session)
+    return {"aborted": True, "was_running": was_running, "user_id": session.session_id}
 
 
 @app.post("/api/pipeline/reset")
-async def reset_pipeline():
-    """Abort running pipeline and reset all state to idle."""
-    global approval_decision, abort_pipeline, current_pipeline_task
-    abort_pipeline = True
-    if not approval_event.is_set():
-        approval_decision = "abort"
-        approval_event.set()
-
-    if current_pipeline_task and not current_pipeline_task.done():
-        current_pipeline_task.cancel()
-        current_pipeline_task = None
-
-    pipeline_state.clear()
-    pipeline_state.update({
-        "is_running": False,
-        "status": "idle",
-        "current_phase": "",
-        "current_stage": "",
-        "pending_approval": None,
-        "message": "",
-        "results": {},
-        "logs": [],
-        "error": None,
-        "started_at": None,
-        "completed_at": None,
-    })
-    _add_log("🔄 Pipeline sıfırlandı və dayandırıldı", "warn")
-    return {"message": "Pipeline sıfırlandı"}
+async def reset_pipeline(request: Request, user_id: Optional[str] = None, thread_id: Optional[str] = None):
+    """Abort caller's running pipeline and reset their session state to idle."""
+    session = session_manager.resolve(request=request, user_id=user_id, thread_id=thread_id)
+    _cancel_session_task(session)
+    session.state.clear()
+    session.state.update(_empty_pipeline_state())
+    _add_log("🔄 Pipeline sıfırlandı və dayandırıldı", "warn", session=session)
+    return {"message": "Pipeline sıfırlandı", "user_id": session.session_id}
 
 
 @app.get("/api/social/postiz/status")
@@ -944,9 +1042,10 @@ async def generate_social_media(req: Optional[SocialGenerateRequest] = None):
 
 
 @app.get("/api/export/shopify")
-async def export_shopify_csv():
+async def export_shopify_csv(request: Request, user_id: Optional[str] = None):
     """Generates a Shopify-compatible CSV file for the selected product."""
-    source = pipeline_state.get("results") or pipeline_state.get("pending_approval")
+    session = session_manager.resolve(request=request, user_id=user_id)
+    source = session.state.get("results") or session.state.get("pending_approval")
     if not source:
         raise HTTPException(status_code=400, detail="No pipeline results available for export.")
         
@@ -1070,10 +1169,62 @@ def _generate_latest_wordpress_html(source: Dict[str, Any]) -> tuple[str, str]:
     return html_content, safe_handle
 
 
+@app.get("/store/{identifier}", response_class=HTMLResponse)
+async def serve_live_hosted_storefront(identifier: str):
+    """
+    Live Hosted DTC Storefront endpoint resolved by `binding_sku` or `catalog_id`.
+    Replaces fake `mystore.com` URLs with an immediately shareable, checkout-capable landing page.
+    """
+    from tools.binding_store import resolve_binding_by_sku
+    from tools.catalog_store import get_catalog_item
+
+    ident = (identifier or "").strip()
+    if not ident:
+        raise HTTPException(status_code=404, detail="Mağaza identifikatoru boşdur.")
+
+    # 1. Search saved Winning Catalog by catalog ID or binding_sku
+    cat_item = await asyncio.to_thread(get_catalog_item, ident)
+    if cat_item:
+        st_html = (cat_item.get("store") or {}).get("wordpress_landing_page_html")
+        if st_html:
+            return HTMLResponse(content=st_html)
+        html_content, _ = _generate_latest_wordpress_html(cat_item)
+        return HTMLResponse(content=html_content)
+
+    # 2. Search active in-memory user sessions for matching binding_sku
+    for sess in session_manager.all_sessions():
+        for bucket_key in ("results", "pending_approval"):
+            bucket = sess.state.get(bucket_key)
+            if not isinstance(bucket, dict):
+                continue
+            st = bucket.get("store") or {}
+            b_sku = str(st.get("binding_sku") or bucket.get("binding_sku") or (bucket.get("product") or {}).get("binding_sku") or "").strip()
+            if st and b_sku == ident:
+                if st.get("wordpress_landing_page_html"):
+                    return HTMLResponse(content=st["wordpress_landing_page_html"])
+                html_content, _ = _generate_latest_wordpress_html(bucket)
+                return HTMLResponse(content=html_content)
+
+    # 3. Fallback: resolve binding record directly from SQLite and render live storefront
+    binding = await asyncio.to_thread(resolve_binding_by_sku, ident)
+    if binding:
+        synth_source = {
+            "product": binding.get("product") or {},
+            "supplier": binding.get("primary_supplier") or {},
+            "unit_economics": binding.get("unit_economics") or {},
+            "store": {},
+        }
+        html_content, _ = _generate_latest_wordpress_html(synth_source)
+        return HTMLResponse(content=html_content)
+
+    raise HTTPException(status_code=404, detail=f"Mağaza tapılmadı: {ident}")
+
+
 @app.get("/api/preview/wordpress")
-async def preview_wordpress_landing_page():
+async def preview_wordpress_landing_page(request: Request, user_id: Optional[str] = None):
     """Renders the generated WordPress / WooCommerce HTML e-commerce site in browser."""
-    source = pipeline_state.get("results") or pipeline_state.get("pending_approval")
+    session = session_manager.resolve(request=request, user_id=user_id)
+    source = session.state.get("results") or session.state.get("pending_approval")
     if not source:
         raise HTTPException(status_code=400, detail="Heç bir aktiv mağaza nəticəsi tapılmadı.")
 
@@ -1082,9 +1233,10 @@ async def preview_wordpress_landing_page():
 
 
 @app.get("/api/export/wordpress")
-async def export_wordpress_html():
+async def export_wordpress_html(request: Request, user_id: Optional[str] = None):
     """Downloads the generated WordPress e-commerce landing page as a ready-to-use .html file."""
-    source = pipeline_state.get("results") or pipeline_state.get("pending_approval")
+    session = session_manager.resolve(request=request, user_id=user_id)
+    source = session.state.get("results") or session.state.get("pending_approval")
     if not source:
         raise HTTPException(status_code=400, detail="Heç bir aktiv mağaza nəticəsi tapılmadı.")
 
@@ -1099,20 +1251,23 @@ async def export_wordpress_html():
 
 
 @app.get("/api/pipeline/status")
-async def get_status():
-    """Get the current pipeline status for UI polling."""
+async def get_status(request: Request, user_id: Optional[str] = None, thread_id: Optional[str] = None):
+    """Get the current pipeline status isolated for the caller's session."""
+    session = session_manager.resolve(request=request, user_id=user_id, thread_id=thread_id)
+    st = session.state
     return {
-        "is_running": pipeline_state["is_running"],
-        "status": pipeline_state["status"],
-        "current_phase": pipeline_state["current_phase"],
-        "current_stage": pipeline_state["current_stage"],
-        "pending_approval": pipeline_state["pending_approval"],
-        "message": pipeline_state.get("message", ""),
-        "error": pipeline_state["error"],
-        "started_at": pipeline_state["started_at"],
-        "completed_at": pipeline_state["completed_at"],
-        "results": pipeline_state.get("results", {}),
-        "logs": pipeline_state.get("logs", []),
+        "user_id": session.session_id,
+        "is_running": st["is_running"],
+        "status": st["status"],
+        "current_phase": st["current_phase"],
+        "current_stage": st["current_stage"],
+        "pending_approval": st["pending_approval"],
+        "message": st.get("message", ""),
+        "error": st["error"],
+        "started_at": st["started_at"],
+        "completed_at": st["completed_at"],
+        "results": st.get("results", {}),
+        "logs": st.get("logs", []),
     }
 
 
@@ -1159,18 +1314,24 @@ async def upload_store_asset(file: UploadFile = File(...)):
 
 
 @app.get("/api/catalog")
-async def list_winning_catalog():
-    """Return all saved 'uğurlu məhsul' entries from catalog storage."""
+async def list_winning_catalog(request: Request, user_id: Optional[str] = None):
+    """Return saved 'uğurlu məhsul' entries from catalog storage (optionally scoped by user_id)."""
     from tools.catalog_store import load_catalog
-    items = load_catalog()
+    req_uid = (user_id or request.headers.get("X-User-Id") or "").strip() or None
+    items = load_catalog(user_id=req_uid)
     compact = []
     for cur in items:
         prod = cur.get("product") or {}
         ue = cur.get("unit_economics") or {}
         st = cur.get("store") or {}
         copy_d = st.get("copy") or {}
+        b_sku = cur.get("binding_sku") or st.get("binding_sku") or ""
+        live_url = st.get("store_url") or (f"/store/{b_sku}" if b_sku else f"/api/catalog/{cur.get('id')}/preview")
         compact.append({
             "id": cur.get("id"),
+            "user_id": cur.get("user_id", "default_user"),
+            "binding_sku": b_sku,
+            "store_url": live_url,
             "created_at": cur.get("created_at"),
             "status": cur.get("status", "winning_product"),
             "brand_name": cur.get("brand_name") or prod.get("name", ""),
@@ -1195,10 +1356,13 @@ async def list_winning_catalog():
 
 
 @app.get("/api/catalog/{item_id}/preview")
-async def preview_catalog_store(item_id: str):
+async def preview_catalog_store(item_id: str, request: Request, user_id: Optional[str] = None):
     """Render the saved WordPress storefront HTML for a winning catalog item."""
     from tools.catalog_store import get_catalog_item
-    item = get_catalog_item(item_id)
+    req_uid = (user_id or request.headers.get("X-User-Id") or "").strip() or None
+    item = get_catalog_item(item_id, user_id=req_uid)
+    if not item and req_uid:
+        item = get_catalog_item(item_id)
     if not item:
         raise HTTPException(status_code=404, detail="Kataloq məhsulu tapılmadı.")
     html_content, _ = _generate_latest_wordpress_html(item)
@@ -1206,21 +1370,21 @@ async def preview_catalog_store(item_id: str):
 
 
 @app.delete("/api/catalog/{item_id}")
-async def remove_catalog_item(item_id: str):
+async def remove_catalog_item(item_id: str, request: Request, user_id: Optional[str] = None):
     """Delete an entry from the saved winning products catalog."""
     from tools.catalog_store import delete_catalog_item
-    deleted = delete_catalog_item(item_id)
+    req_uid = (user_id or request.headers.get("X-User-Id") or "").strip() or None
+    deleted = delete_catalog_item(item_id, user_id=req_uid)
     if not deleted:
         raise HTTPException(status_code=404, detail="Kataloq məhsulu tapılmadı.")
     return {"deleted": True, "id": item_id}
 
 
 @app.post("/api/pipeline/approve")
-async def approve_pipeline(req: ApproveRequest):
-    """Submit a human approval decision."""
-    global approval_decision
-
-    pending = pipeline_state.get("pending_approval")
+async def approve_pipeline(req: ApproveRequest, request: Request):
+    """Submit a human approval decision isolated to the caller's PipelineSession."""
+    session = session_manager.resolve(request=request, user_id=req.user_id, thread_id=req.thread_id)
+    pending = session.state.get("pending_approval")
     if not pending:
         raise HTTPException(
             status_code=400,
@@ -1262,15 +1426,19 @@ async def approve_pipeline(req: ApproveRequest):
         req.store_config = cfg
 
     if req.decision == "add_another_product":
-        approval_decision = {"decision": "add_another_product"}
+        session.approval_decision = {"decision": "add_another_product"}
     elif req.decision.startswith("brand"):
-        approval_decision = {"decision": req.decision, "brand_term": (req.brand_term or "").strip()}
+        session.approval_decision = {"decision": req.decision, "brand_term": (req.brand_term or "").strip()}
     elif req.decision.startswith("approved") or req.decision.startswith("research") or req.decision.startswith("search_1688"):
         decision_dict: Dict[str, Any] = {"decision": req.decision}
         if req.manual_link:
             decision_dict["manual_link"] = req.manual_link
         if req.backup_link:
             decision_dict["backup_link"] = req.backup_link
+        if req.manual_cost_usd is not None:
+            decision_dict["manual_cost_usd"] = req.manual_cost_usd
+        if req.manual_price_cny is not None:
+            decision_dict["manual_price_cny"] = req.manual_price_cny
         if req.auto_failover is not None:
             decision_dict["auto_failover"] = bool(req.auto_failover)
         if req.video_url_1:
@@ -1302,15 +1470,18 @@ async def approve_pipeline(req: ApproveRequest):
         if req.feedback and req.feedback.strip():
             decision_dict["feedback"] = req.feedback.strip()
 
-        approval_decision = decision_dict if len(decision_dict) > 1 else req.decision
+        session.approval_decision = decision_dict if len(decision_dict) > 1 else req.decision
     else:
         if req.feedback and req.feedback.strip():
-            approval_decision = {"decision": req.decision, "feedback": req.feedback.strip()}
+            session.approval_decision = {"decision": req.decision, "feedback": req.feedback.strip()}
         else:
-            approval_decision = req.decision
+            session.approval_decision = req.decision
 
-    approval_event.set()
-    return {"message": f"Qərar qəbul edildi: {req.decision}"}
+    if session is _default_session:
+        global approval_decision
+        approval_decision = session.approval_decision
+    session.approval_event.set()
+    return {"message": f"Qərar qəbul edildi: {req.decision}", "user_id": session.session_id}
 
 
 @app.get("/api/creative/preflight")
@@ -1344,13 +1515,15 @@ async def api_creative_preflight(
 class RetryVariantRequest(BaseModel):
     run_uid: str
     variant_index: int
+    user_id: Optional[str] = None
 
 
 @app.post("/api/creative/retry-variant")
-async def api_creative_retry_variant(req: RetryVariantRequest):
+async def api_creative_retry_variant(req: RetryVariantRequest, request: Request):
     """Retry ONLY a single failed creative variant using the run's cached shared assets ($0 shared B-Roll/audio)."""
     from agents.creative import retry_cached_creative_variant
 
+    session = session_manager.resolve(request=request, user_id=req.user_id)
     try:
         rebuilt = await retry_cached_creative_variant(req.run_uid.strip(), int(req.variant_index))
     except FileNotFoundError as exc:
@@ -1359,7 +1532,7 @@ async def api_creative_retry_variant(req: RetryVariantRequest):
         raise HTTPException(status_code=500, detail=f"Variant yenidən cəhd uğursuz oldu: {exc}")
 
     # Update live pending_approval & results state so UI immediately reflects the recovered variant
-    pa = pipeline_state.get("pending_approval")
+    pa = session.state.get("pending_approval")
     if isinstance(pa, dict) and isinstance(pa.get("creatives"), list):
         creatives_list = pa["creatives"]
         if 0 <= req.variant_index < len(creatives_list):
@@ -1367,7 +1540,7 @@ async def api_creative_retry_variant(req: RetryVariantRequest):
         ca = pa.get("creative_assets")
         if isinstance(ca, dict) and isinstance(ca.get("ad_scripts"), list) and 0 <= req.variant_index < len(ca["ad_scripts"]):
             ca["ad_scripts"][req.variant_index] = rebuilt
-    res_creatives = pipeline_state.get("results", {}).get("creatives")
+    res_creatives = session.state.get("results", {}).get("creative") or session.state.get("results", {}).get("creatives")
     if isinstance(res_creatives, list) and 0 <= req.variant_index < len(res_creatives):
         res_creatives[req.variant_index] = rebuilt
 
@@ -1433,19 +1606,21 @@ async def api_creative_generate_avatar(req: GenerateAvatarRequest):
 
 
 @app.get("/api/pipeline/results")
-async def get_results():
-    """Return the pipeline results (products, supplier, store, creatives, ads)."""
-    return pipeline_state["results"]
+async def get_results(request: Request, user_id: Optional[str] = None, thread_id: Optional[str] = None):
+    """Return the caller session's pipeline results (products, supplier, store, creatives)."""
+    session = session_manager.resolve(request=request, user_id=user_id, thread_id=thread_id)
+    return session.state["results"]
 
 
 @app.get("/api/pipeline/logs")
-async def stream_logs(request: Request):
-    """SSE endpoint — streams real-time log events to the browser."""
+async def stream_logs(request: Request, user_id: Optional[str] = None, thread_id: Optional[str] = None):
+    """SSE endpoint — streams isolated real-time log events to the caller's browser."""
+    session = session_manager.resolve(request=request, user_id=user_id, thread_id=thread_id)
     q: asyncio.Queue = asyncio.Queue(maxsize=500)
-    log_queues.append(q)
+    session.log_queues.append(q)
 
-    # Send existing logs first
-    for entry in pipeline_state["logs"]:
+    # Send existing session logs first
+    for entry in session.state["logs"]:
         try:
             q.put_nowait(json.dumps(entry, ensure_ascii=False))
         except asyncio.QueueFull:
@@ -1460,11 +1635,10 @@ async def stream_logs(request: Request):
                     msg = await asyncio.wait_for(q.get(), timeout=30.0)
                     yield {"data": msg}
                 except asyncio.TimeoutError:
-                    # Send keepalive comment to prevent connection drop
                     yield {"comment": "keepalive"}
         finally:
-            if q in log_queues:
-                log_queues.remove(q)
+            if q in session.log_queues:
+                session.log_queues.remove(q)
 
     return EventSourceResponse(event_generator())
 
@@ -1720,13 +1894,14 @@ class CreateOrderRequest(BaseModel):
 
 
 @app.post("/api/orders/create")
-async def api_create_order(req: CreateOrderRequest):
+async def api_create_order(req: CreateOrderRequest, request: Request, user_id: Optional[str] = None):
     """Creates an automated CJ Dropshipping order or a 1688/HyperSKU/SourcinBox agent order pack."""
     from tools.order_automation import place_automated_order
 
-    sup = req.supplier or pipeline_state.get("results", {}).get("supplier")
-    if not sup and pipeline_state.get("pending_approval"):
-        sup = pipeline_state["pending_approval"].get("supplier")
+    session = session_manager.resolve(request=request, user_id=user_id)
+    sup = req.supplier or session.state.get("results", {}).get("supplier")
+    if not sup and session.state.get("pending_approval"):
+        sup = session.state["pending_approval"].get("supplier")
     if not sup:
         raise HTTPException(
             status_code=400,
@@ -1754,6 +1929,7 @@ async def api_create_order(req: CreateOrderRequest):
     _add_log(
         f"📦 Faza 3 Sifariş [{res['order_number']}]: {res['status']} — {res['api_message']}",
         "success" if "ERROR" not in res["status"] else "warn",
+        session=session,
     )
     return res
 
@@ -1809,18 +1985,19 @@ async def api_monitoring_status():
 
 
 @app.post("/api/monitoring/register")
-async def api_monitoring_register():
+async def api_monitoring_register(request: Request, user_id: Optional[str] = None):
     """Registers the current active/approved supplier + backups into Phase 4 monitoring."""
     from tools.supplier_monitor import register_supplier_watch
 
-    results = pipeline_state.get("results") or {}
+    session = session_manager.resolve(request=request, user_id=user_id)
+    results = session.state.get("results") or {}
     sup = results.get("supplier")
     all_sups = results.get("suppliers") or []
     prod = results.get("product") or {}
-    if not sup and pipeline_state.get("pending_approval"):
-        sup = pipeline_state["pending_approval"].get("supplier")
-        all_sups = pipeline_state["pending_approval"].get("suppliers") or []
-        prod = pipeline_state["pending_approval"].get("product") or {}
+    if not sup and session.state.get("pending_approval"):
+        sup = session.state["pending_approval"].get("supplier")
+        all_sups = session.state["pending_approval"].get("suppliers") or []
+        prod = session.state["pending_approval"].get("product") or {}
     if not sup:
         raise HTTPException(status_code=400, detail="Monitorinqə əlavə ediləcək aktiv tədarükçü yoxdur.")
 
@@ -1830,7 +2007,7 @@ async def api_monitoring_register():
         all_sups,
         prod.get("name", ""),
     )
-    _add_log(f"👁️ Tədarükçü monitorinqə alındı (Watch #{watch_id}): {sup.get('supplier_name', '')}", "info")
+    _add_log(f"👁️ Tədarükçü monitorinqə alındı (Watch #{watch_id}): {sup.get('supplier_name', '')}", "info", session=session)
     return {"success": True, "watch_id": watch_id}
 
 
@@ -1850,20 +2027,22 @@ async def api_monitoring_check_now():
 
 
 @app.post("/api/monitoring/switch-backup")
-async def api_monitoring_switch_backup(req: SwitchBackupRequest):
-    """Promotes Backup #2 supplier to Primary and updates pipeline_state.results."""
+async def api_monitoring_switch_backup(req: SwitchBackupRequest, request: Request, user_id: Optional[str] = None):
+    """Promotes Backup #2 supplier to Primary and updates session.state.results."""
     from tools.supplier_monitor import switch_to_backup_supplier
 
+    session = session_manager.resolve(request=request, user_id=user_id)
     res = await asyncio.to_thread(switch_to_backup_supplier, req.watch_id, req.backup_index)
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("error", "Ehtiyat tədarükçüyə keçid uğursuz oldu."))
 
     new_sup = res.get("new_supplier")
-    if isinstance(pipeline_state.get("results"), dict) and new_sup:
-        pipeline_state["results"]["supplier"] = new_sup
+    if isinstance(session.state.get("results"), dict) and new_sup:
+        session.state["results"]["supplier"] = new_sup
     _add_log(
         f"🔄 Ehtiyat tədarükçüyə (#2) keçid edildi: {new_sup.get('supplier_name', 'N/A') if new_sup else 'N/A'}",
         "success",
+        session=session,
     )
     return res
 
@@ -1953,15 +2132,16 @@ class PublicStoreOrderRequest(BaseModel):
 
 
 @app.post("/api/store/public-order")
-async def api_public_store_order(req: PublicStoreOrderRequest):
+async def api_public_store_order(req: PublicStoreOrderRequest, request: Request):
     """
     Receives public customer orders directly from the Agent 3 Global DTC storefront modal (#quick-order-form),
-    resolves the bound supplier via binding_sku (or active pipeline supplier), and triggers place_automated_order().
+    resolves the bound supplier via binding_sku (or active pipeline supplier), and queues an AWAITING_PAYMENT draft order.
     """
     from tools.binding_store import resolve_binding_by_sku
     from tools.order_automation import place_automated_order
 
-    results = pipeline_state.get("results") or {}
+    session = session_manager.resolve(request=request)
+    results = session.state.get("results") or {}
     fallback_sup = dict(results.get("supplier") or {})
     b_sku = (req.binding_sku or "").strip()
     if b_sku:
@@ -1983,11 +2163,13 @@ async def api_public_store_order(req: PublicStoreOrderRequest):
         max(1, int(req.quantity or 1)),
         "customer",
         False,
+        "AWAITING_PAYMENT",
     )
     _add_log(
         f"🛍️ Mağaza Sifarişi [{order_res.get('order_number')}]: {req.product_name} (x{req.quantity}) | "
-        f"SKU: {req.binding_sku or 'N/A'} | Kanal: {order_res.get('platform')}",
+        f"SKU: {req.binding_sku or 'N/A'} | Ödəniş: {order_res.get('payment_status')} | Kanal: {order_res.get('platform')}",
         "success" if order_res.get("success") else "warn",
+        session=session,
     )
     return {
         "success": bool(order_res.get("success")),
@@ -1995,6 +2177,7 @@ async def api_public_store_order(req: PublicStoreOrderRequest):
         "supplier_order_id": order_res.get("supplier_order_id"),
         "channel": order_res.get("platform"),
         "status": order_res.get("status"),
+        "payment_status": order_res.get("payment_status", "AWAITING_PAYMENT"),
         "details": order_res,
     }
 
@@ -2203,7 +2386,7 @@ class IntegrationTestRequest(BaseModel):
 
 
 @app.get("/api/health")
-async def api_health():
+async def api_health(request: Request, user_id: Optional[str] = None):
     """Production domain & reverse-proxy health endpoint."""
     from dotenv import dotenv_values
     env_path = PROJECT_ROOT / ".env"
@@ -2214,12 +2397,14 @@ async def api_health():
         v = os.getenv(k) or file_vals.get(k)
         if _is_key_configured(v):
             configured_count += 1
+    session = session_manager.resolve(request=request, user_id=user_id)
     return {
         "status": "ok",
-        "service": "ApexCart AI SaaS OS",
+        "service": "ForzaDrop AI SaaS OS",
         "version": "2.5.0",
-        "pipeline_running": pipeline_state.get("is_running", False),
-        "pipeline_status": pipeline_state.get("status", "idle"),
+        "pipeline_running": session.state.get("is_running", False),
+        "pipeline_status": session.state.get("status", "idle"),
+        "active_sessions": session_manager.active_count(),
         "configured_integrations": configured_count,
         "total_integrations": len(SAAS_INTEGRATION_KEYS),
         "timestamp": datetime.now().isoformat(),
@@ -2333,7 +2518,7 @@ async def api_test_integration(req: IntegrationTestRequest):
         from tools.notification_tools import send_telegram_notification
         raw = await asyncio.to_thread(
             send_telegram_notification,
-            "✅ *ApexCart AI SaaS*: Telegram bildiriş inteqrasiyası aktivdir!",
+            "✅ *ForzaDrop AI SaaS*: Telegram bildiriş inteqrasiyası aktivdir!",
         )
         try:
             parsed = json.loads(raw)

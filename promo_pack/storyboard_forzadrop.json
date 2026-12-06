@@ -1,0 +1,82 @@
+{
+  "title": "ForzaDrop AI — 35s Product Launch Film (Framer Agents Style)",
+  "resolution": "1920x1080",
+  "fps": 60,
+  "final_domain": "forzadrop.com",
+  "target_output_path": "web/public/brand/apexcart-promo.mp4",
+  "scenes": [
+    {
+      "id": "01_prompt_hook",
+      "time": "00:00 - 00:04",
+      "vo": "Launching an e-commerce brand with AI shouldn't mean giving up control.",
+      "visual": "Pure black #000000, glowing #0099ff prompt box typing: 'Find a viral gadget, match 1688 factory, build AIDA store & 9:16 UGC ads'.",
+      "assets": [
+        "03_BRAND_ASSETS/01_prompt_hook_1080p.png",
+        "04_SFX/typing_burst.wav"
+      ]
+    },
+    {
+      "id": "02_workspace_agents",
+      "time": "00:04 - 00:10",
+      "vo": "That's why ForzaDrop puts six specialized agents directly inside your workspace, giving you the speed of autonomous AI...",
+      "visual": "3D zoom-out into /app Pipeline & HITL workspace: 6-stage strip glowing + Agent 01 returning 3 winning product cards.",
+      "assets": [
+        "02_UI_CAPTURES/02_app_pipeline_dark.png",
+        "02_UI_CAPTURES/01_landing_hero_canvas.png",
+        "04_SFX/whoosh.wav"
+      ]
+    },
+    {
+      "id": "03_hitl_control",
+      "time": "00:10 - 00:15",
+      "vo": "...with seven human approval gates before a single dollar is spent.",
+      "visual": "Macro zoom on GATE 01..07 stepper + Store Config tabs (Brand, Design System, Gallery) and click highlight.",
+      "assets": [
+        "02_UI_CAPTURES/03_app_radar.png",
+        "04_SFX/ui_click.wav"
+      ]
+    },
+    {
+      "id": "04_sourcing_1688",
+      "time": "00:15 - 00:20",
+      "vo": "Match verified 1688 and CJ factories via 64-bit visual hashing, with live YunExpress landed costs.",
+      "visual": "Sourcing & 3PL view: 1688 visual match + Dropship vs Bulk 3PL economics card.",
+      "assets": [
+        "02_UI_CAPTURES/04_app_sourcing_3pl.png",
+        "04_SFX/whoosh.wav"
+      ]
+    },
+    {
+      "id": "05_store_and_ugc",
+      "time": "00:20 - 00:26",
+      "vo": "Publish AIDA storefronts in one click, and render 9 by 16 AI UGC ads ready to convert.",
+      "visual": "Split / swipe transition between Store & Catalog and 9:16 UGC Studio (12 creators + real vertical video samples).",
+      "assets": [
+        "02_UI_CAPTURES/05_app_store_catalog.png",
+        "02_UI_CAPTURES/06_app_ugc_studio.png",
+        "02_UI_CAPTURES/00_landing_ugc_showcase.png"
+      ]
+    },
+    {
+      "id": "06_social_and_ads",
+      "time": "00:26 - 00:31",
+      "vo": "And let Agent Five and Six handle your seven-day socials and Meta campaigns.",
+      "visual": "Fast multi-window fan-out showing Social & Postiz + Meta Ads CBO/ABO blueprint.",
+      "assets": [
+        "02_UI_CAPTURES/07_app_social_postiz.png",
+        "02_UI_CAPTURES/08_app_meta_ads.png",
+        "04_SFX/ui_click.wav"
+      ]
+    },
+    {
+      "id": "07_outro_domain",
+      "time": "00:31 - 00:35",
+      "vo": "Try ForzaDrop today.",
+      "visual": "Pure black #000000, typing animation 'forzadrop.com' followed by ForzaDrop neon mark.",
+      "assets": [
+        "03_BRAND_ASSETS/02_outro_forzadrop_1080p.png",
+        "03_BRAND_ASSETS/03_forzadrop_mark_1080p.png"
+      ]
+    }
+  ]
+}

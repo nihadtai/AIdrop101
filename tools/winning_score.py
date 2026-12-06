@@ -12,7 +12,7 @@ The pillars are combined by ``final_score``, filtered by ``gate_reasons`` and ra
 ``rank_candidates``. Weights are assumptions to be calibrated against real sales.
 
 Agent 1 offers a candidate only when it also passes ``quality_reasons`` (margin found,
-score and data coverage above the configured minimum); ``select_candidates`` completes the
+score above the configured minimum); ``select_candidates`` completes the
 data of the best candidates in small batches until enough pass.
 
 CLI (local data and caches only; ``--enrich N`` makes paid/quota calls for the top N)::
@@ -37,7 +37,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from tools import brand_blocklist, economics_config, radar_common, radar_history, scoring_data, source_1688
+from tools import (
+    brand_blocklist, economics_config, radar_common, radar_history, scoring_data, shopify_store_validator, source_1688,
+)
 from tools.product_clusters import CatalogIndex
 from tools.unit_economics import net_profit_at
 
@@ -76,19 +78,9 @@ DEFAULTS: Dict[str, Any] = {
     },
     "margin": {
         "amazon_to_dtc_uplift": 1.5,
-        "default_shipping_usd": 5.0,
         "min_margin_multiple": 3.0,
         "low_net_profit_usd": 8.0,
         "low_net_factor": 0.7,
-        "min_similarity": 52,
-        # looser CJ title match (a margin from it is marked as not verified). Measured with
-        # scripts/cj_match_eval.py on 112 labelled pairs (2026-12-05): precision 42% at
-        # similarity 50, 64% at 55, 100% at 60 but there all the gain came from one query.
-        # Off: low recall comes from brand/model words in the queries, not from the rule.
-        "cj_relaxed_match": False,
-        "relaxed_min_overlap": 0.6,
-        "relaxed_min_similarity": 60,
-        "min_cost_share": 0.08,
         "catalog_price_band": [0.6, 2.5],
         "catalog_min_stores": 2,
         # when Amazon shows no price: more stores, and their prices must agree
@@ -96,10 +88,8 @@ DEFAULTS: Dict[str, Any] = {
         "catalog_anchorless_max_spread": 2.5,
         "max_amazon_price_usd": 60.0,  # above this it is not a dropshipping product
         "ttl_hours": 24,
-        "empty_ttl_hours": 6,
-        "request_delay_s": 1.2,
     },
-    "source_1688": {                      # used only when CJ has no supplier
+    "source_1688": {                      # the only cost source: the Amazon/Shopify photo searched on 1688
         "enabled": True,
         "actor": "crawleast~1688-image-search-scraper",
         "start_usd": 0.01,                # run base fee
@@ -117,7 +107,7 @@ DEFAULTS: Dict[str, Any] = {
         # landed cost (3PL agent, China freight, YunExpress line, duty): config/economics.json
     },
     "saturation": {
-        "block_score": 85,
+        "block_score": 80,  # was 85 while CJ listings were a third component
         "block_min_stores": 10,
         "old_age_days": 180,
         "old_age_trend_below": 40,
@@ -130,20 +120,17 @@ DEFAULTS: Dict[str, Any] = {
         "weights": {"velocity": 0.40, "trend": 0.25, "margin": 0.35},  # "ads" weight lives in the ads block
         "saturation_weight": 0.5,
         "stale_confidence_factor": 0.5,  # a stale pillar counts only this much towards confidence
-        # cheap branded goods that cannot be dropshipped; added to amazon.exclude_brands and to
-        # the terms marked with "Brenddir" (data/radar/brand_blocklist.json)
-        "exclude_brands": [],
         # licensed or otherwise unsellable products, in every category / only in one category,
         # where a title with a keep term stays (a foundation brush is a tool, not a cosmetic)
         "exclude_terms": [],
         "exclude_terms_by_category": {},
         "keep_terms_by_category": {},
-        "block_trademark_symbols": False,  # a ® or ™ in the title marks a brand
-        # quality bar for an offered product, checked after its data is complete
+        # quality bar for an offered product, checked after its data is complete: a margin and
+        # a score of at least min_score (a data-coverage minimum was dropped: it never rejected
+        # anything the margin and score checks had not already rejected)
         "min_score": 30,
-        "min_confidence": 0.65,
         "require_margin": True,
-        # Agent 1 completes the data (CJ, 1688, Trends) of this many candidates at a time, and of
+        # Agent 1 completes the data (1688, Trends) of this many candidates at a time, and of
         # at most enrich_max per run, until it has 3 that pass
         "enrich_batch": 3,
         "enrich_max": 9,
@@ -421,13 +408,12 @@ def trend_pillar(trend: Optional[Dict[str, Any]], keyword: str, cfg: Dict[str, A
 def margin_pillar(
     retail: Optional[Dict[str, Any]],
     supplier: Optional[Dict[str, Any]],
-    shipping_usd: Optional[float],
     cfg: Dict[str, Any],
     fetched_at: str = "",
 ) -> PillarResult:
     """
-    ``retail`` = {"price", "source", "url"}; ``supplier`` = a CJ candidate or a 1688 estimate
-    (``source_1688.estimate_supplier``). Only a strictly matched CJ cost counts as verified.
+    ``retail`` = {"price", "source", "url"}; ``supplier`` = a 1688 estimate
+    (``source_1688.estimate_supplier``). A 1688 cost is always an estimate, never verified.
     Without a margin ``details["missing"]`` says what was missing: "retail" or "supplier".
     """
     details: Dict[str, Any] = {
@@ -445,15 +431,7 @@ def margin_pillar(
         details["missing"] = "retail" if not retail else "supplier"
         return PillarResult(reject_reason=too_expensive, details=details)
 
-    source = supplier.get("source", "cj")
-    match = supplier.get("match", "strict") if source == "cj" else None
-    if source == "1688":
-        shipping_usd = None
-    shipping_estimated = shipping_usd is None
-    if source == "1688":
-        shipping = float(supplier["extras_usd"])
-    else:
-        shipping = float(cfg["default_shipping_usd"]) if shipping_estimated else float(shipping_usd)
+    shipping = float(supplier["extras_usd"])  # China freight, 3PL fee, YunExpress line, duty
     price, cost = float(retail["price"]), float(supplier["cost"])
     landed = round(cost + shipping, 2)
     multiple = round(price / landed, 2)
@@ -465,32 +443,20 @@ def margin_pillar(
     minimum = float(cfg["min_margin_multiple"])
     details.update(
         landed_cost_usd=landed, margin_multiple=multiple, net_profit_usd=net,
-        margin_verified=source == "cj" and match == "strict",
-        shipping_estimated=shipping_estimated, cost_source=source,
-        supplier_hint=(
-            {"cj_pid": supplier.get("pid"), "cost": cost, "freight": None if shipping_estimated else shipping}
-            if source == "cj" else
-            {"offer_id": supplier.get("pid"), "url": supplier.get("url"), "cost": cost}
-        ),
+        cost_source="1688",
+        supplier_hint={"offer_id": supplier.get("pid"), "url": supplier.get("url"), "cost": cost},
     )
-    if match:
-        details["cj_match"] = match
-    if source == "1688":
-        cost_text = (
-            f"1688 təxmini: {supplier['matches']} oxşar şəklin medianı ¥{supplier['price_cny']:g} = ${cost:.2f}, "
-            f"üstəgəl Çin daxili çatdırılma, 3PL agent haqqı və YunExpress ${shipping:.2f} = {multiple}x"
-        )
-    else:
-        ship_note = " (çatdırılma təxminidir)" if shipping_estimated else ""
-        match_note = f" (CJ yumşaq uyğunluq: '{str(supplier.get('name') or '')[:60]}')" if match == "relaxed" else ""
-        cost_text = f"maya ${cost:.2f} + çatdırılma ${shipping:.2f}{ship_note} = {multiple}x{match_note}"
+    cost_text = (
+        f"1688 təxmini: {supplier['matches']} oxşar şəklin medianı ¥{supplier['price_cny']:g} = ${cost:.2f}, "
+        f"üstəgəl Çin daxili çatdırılma, 3PL agent haqqı və YunExpress ${shipping:.2f} = {multiple}x"
+    )
     return PillarResult(
         score=round(score, 1), available=True,
-        partial=shipping_estimated or retail.get("source") == "amazon_estimate",
+        partial=retail.get("source") == "amazon_estimate",
         reject_reason=too_expensive or (f"marja aşağıdır ({multiple}x < {minimum:g}x)" if multiple < minimum else ""),
         evidence=[
             _ev(retail["source"], f"satış ${price:.2f}", retail.get("url", ""), fetched_at),
-            _ev(source, cost_text, supplier.get("url") or "", fetched_at),
+            _ev("1688", cost_text, supplier.get("url") or "", fetched_at),
         ],
         details=details,
     )
@@ -509,7 +475,6 @@ def saturation_pillar(
     *,
     store_count: Optional[int],
     amazon_reviews: Optional[int],
-    cj_listed: Optional[int],
     age_days: Optional[float],
     trend_score: Optional[float],
     internal_users: Optional[int],
@@ -519,7 +484,6 @@ def saturation_pillar(
     components = {
         "stores": _step(store_count, [(10, 90), (5, 60), (3, 30)]),
         "amazon_reviews": _step(amazon_reviews, [(25000, 90), (5000, 60), (500, 25)]),
-        "cj_listed": _step(cj_listed, [(5000, 90), (1000, 60), (200, 30)]),
         "internal_users": _step(internal_users, [(20, 60), (5, 30)]),
     }
     present = [v for v in components.values() if v is not None]
@@ -548,12 +512,10 @@ def saturation_pillar(
         facts.append(f"{store_count} izlənən mağaza satır")
     if amazon_reviews is not None:
         facts.append(f"Amazon {amazon_reviews} rəy")
-    if cj_listed is not None:
-        facts.append(f"CJ-də {cj_listed} dəfə listlənib")
     if internal_users:
         facts.append(f"{internal_users} istifadəçiyə göstərilib")
     return PillarResult(
-        score=round(score, 1), available=True, partial=cj_listed is None, reject_reason=reject,
+        score=round(score, 1), available=True, reject_reason=reject,
         evidence=[_ev("radar", ", ".join(facts))],
         details={"components": {k: v for k, v in components.items() if v is not None}},
     )
@@ -667,8 +629,6 @@ def evaluate_clusters(
     cluster_ids: List[str],
     *,
     fetch_trends: bool = False,
-    fetch_cj: bool = False,
-    fetch_freight: bool = False,
     fetch_1688: bool = False,
     now: Optional[datetime] = None,
     country: str = "US",
@@ -677,12 +637,12 @@ def evaluate_clusters(
     Compute all pillars for the clusters. Without the ``fetch_*`` flags only local data and
     caches are used (no network, no cost).
 
-    ``country`` is the market the products are sold to (UK = GB): the search trend, the CJ
-    shipping and the YunExpress line of a 1688 estimate are for it. Sales signals and retail
+    ``country`` is the market the products are sold to (UK = GB): the search trend and the
+    YunExpress line of a 1688 estimate are for it. Sales signals and retail
     prices stay those of the US radar (Amazon.com, USD).
 
-    The margin comes first: CJ (free quota), then a paid 1688 image search only where CJ has no
-    supplier. Google Trends is then fetched only for clusters that have a margin (when the
+    The margin comes first: the only cost source is a paid 1688 image search of the product photo
+    (never for items without a retail price or above the price cap). Google Trends is then fetched only for clusters that have a margin (when the
     margin is required), so no money goes to candidates that cannot be offered anyway.
     ``unfetched`` lists the lookups that still have no answer and that a fetch could change.
     """
@@ -709,29 +669,18 @@ def evaluate_clusters(
 
     saturated = list(cfg["saturation"].get("known_saturated") or SATURATED_PRODUCTS)
     # Shopify stores that sell sourced products; every other tracked store is a brand's own shop
-    shopify_cfg = radar_common.load_radar_config().get("shopify", {})
-    dropship = {str(s).lower().strip() for s in shopify_cfg.get("dropship_stores") or []}
+    dropship = shopify_store_validator.dropship_domains()  # configured + found in the Meta Ad Library
 
-    # 1. margin: retail price, then CJ, then 1688 where CJ has no supplier
+    # 1. margin: retail price, then the 1688 image search for the cost
     costs: Dict[str, Dict[str, Any]] = {}
     for c in clusters:
         cid, obs, query = c["cluster_id"], c["observations"], queries[c["cluster_id"]]
         retail = _retail_price(obs, query, catalog_prices, margin_cfg)
-        # without a retail price no margin can come out of a lookup, so none is made
-        quote = scoring_data.get_cj_quote(query, margin_cfg, fetch=fetch_cj and retail is not None)
-        supplier = shipping = None
-        if quote and retail:
-            supplier = scoring_data.pick_cj_supplier(
-                quote, retail["price"], float(margin_cfg["min_cost_share"]), bool(margin_cfg["cj_relaxed_match"])
-            )
-        if supplier:
-            shipping = scoring_data.get_cj_freight(supplier["pid"], margin_cfg, fetch=fetch_freight, country=market)
         # paid, so never for items already outside the dropshipping price range
         too_expensive = retail is not None and (retail.get("amazon_price") or 0) > float(margin_cfg["max_amazon_price_usd"])
-        image = _search_image(obs) if retail and not supplier and not too_expensive else ""
+        image = _search_image(obs) if retail and not too_expensive else ""
         costs[cid] = {
-            "retail": retail, "quote": quote, "supplier": supplier, "shipping": shipping,
-            "fetched_at": (quote or {}).get("fetched_at", ""),
+            "retail": retail, "supplier": None, "fetched_at": "",
             "image_1688": image if cfg_1688.get("enabled", True) else "",
         }
 
@@ -744,7 +693,7 @@ def evaluate_clusters(
             d["supplier"] = source_1688.estimate_supplier(found, d["retail"]["price"], cfg_1688, market)
             d["fetched_at"] = found["fetched_at"] if d["supplier"] else d["fetched_at"]
     margins = {
-        cid: margin_pillar(d["retail"], d["supplier"], d["shipping"], margin_cfg, d["fetched_at"])
+        cid: margin_pillar(d["retail"], d["supplier"], margin_cfg, d["fetched_at"])
         for cid, d in costs.items()
     }
 
@@ -764,16 +713,15 @@ def evaluate_clusters(
         trend = trend_pillar(trends.get(query), query, trend_cfg)
         reviews = [r["reviews"] for r in _latest_value(obs, "amazon", "reviews").values()]
         first_seen = min((t for r in obs if (t := radar_common.parse_iso(r["observed_at"]))), default=None)
-        listed = [x["listed"] for x in scoring_data.strict_candidates(d["quote"])]
         own_stores = {r.get("origin") for r in obs if r["source"] == "shopify"}
-        shop_domains = {str(s).lower() for s in own_stores if s}
+        shop_domains = {shopify_store_validator.normalise_domain(s) for s in own_stores if s}
+        # seen only in brand shops: no dropship store and no other source (Amazon, Meta ads, TikTok, ...)
         brand_store_only = (
-            bool(shop_domains) and not (shop_domains & dropship) and not any(r["source"] == "amazon" for r in obs)
+            bool(shop_domains) and not (shop_domains & dropship) and all(r["source"] == "shopify" for r in obs)
         )
         saturation = saturation_pillar(
             store_count=len(own_stores | set(catalog_stores.stores_selling(c["title"]))),
             amazon_reviews=max(reviews) if reviews else None,
-            cj_listed=max(listed) if listed else None,
             age_days=(now - first_seen).total_seconds() / 86400 if first_seen else None,
             trend_score=trend.score,
             internal_users=users.get(c["title"]),
@@ -782,13 +730,8 @@ def evaluate_clusters(
         )
 
         unfetched: List[str] = []
-        if d["retail"]:
-            if d["quote"] is None:
-                unfetched.append("cj")
-            elif d["supplier"] and d["supplier"].get("source", "cj") == "cj" and d["shipping"] is None:
-                unfetched.append("freight")
-            if d["image_1688"] and found_1688.get(cid) is None:
-                unfetched.append("1688")
+        if d["image_1688"] and found_1688.get(cid) is None:
+            unfetched.append("1688")
         if query in trend_unknown:
             unfetched.append("trend")
 
@@ -850,7 +793,6 @@ def gate_reasons(
     blocked_brands: List[str],
     *,
     blocked_terms: Optional[List[str]] = None,
-    trademark: bool = False,
     brand_store_only: bool = False,
 ) -> List[str]:
     """Why a candidate must not be offered; empty when it passes."""
@@ -861,7 +803,7 @@ def gate_reasons(
     term = radar_common.contains_any(title, blocked_terms or [])
     if term:
         reasons.append(f"satışa uyğun olmayan məhsuldur ({term})")
-    if trademark and _TRADEMARK.search(title or ""):
+    if _TRADEMARK.search(title or ""):
         reasons.append("brendli məhsuldur (®/™ işarəsi)")
     if brand_store_only:
         reasons.append("yalnız brend mağazasında satılır")
@@ -874,15 +816,15 @@ def gate_reasons(
 def _missing_margin_reason(margin: PillarResult, unfetched: List[str]) -> str:
     if margin.details.get("missing") == "retail":
         return "satış qiyməti tapılmadı"
-    if {"cj", "1688"} & set(unfetched):
-        return "tədarükçü yoxlanılmayıb (CJ/1688 datası yoxdur)"
-    return "tədarükçü tapılmadı (CJ, 1688)"
+    if "1688" in unfetched:
+        return "tədarükçü yoxlanılmayıb (1688 datası yoxdur)"
+    return "tədarükçü tapılmadı (1688)"
 
 
 def quality_reasons(r: Dict[str, Any], cfg: Dict[str, Any]) -> List[str]:
     """
-    Why a candidate that passed the gates is still not good enough to offer: no margin, low
-    score or too little data. Meant for a candidate whose data is complete; empty when it passes.
+    Why a candidate that passed the gates is still not good enough to offer: no margin or a low
+    score. Meant for a candidate whose data is complete; empty when it passes.
     """
     final = cfg["final"]
     reasons: List[str] = []
@@ -892,18 +834,12 @@ def quality_reasons(r: Dict[str, Any], cfg: Dict[str, Any]) -> List[str]:
     min_score = float(final.get("min_score", 0))
     if r["final"] < min_score:
         reasons.append(f"bal aşağıdır ({r['final']:g} < {min_score:g})")
-    min_confidence = float(final.get("min_confidence", 0))
-    if r["confidence"] < min_confidence:
-        reasons.append(f"data əhatəsi azdır ({r['confidence']:.0%} < {min_confidence:.0%})")
     return reasons
 
 
 def _blocked_brands(cfg: Dict[str, Any]) -> List[str]:
     amazon = radar_common.load_radar_config().get("amazon", {})
-    return (
-        list(amazon.get("exclude_brands", [])) + list(cfg["final"]["exclude_brands"])
-        + brand_blocklist.load_terms()
-    )
+    return list(amazon.get("exclude_brands", [])) + brand_blocklist.load_terms()
 
 
 def _blocked_terms(cfg: Dict[str, Any], category: str, title: str) -> List[str]:
@@ -921,21 +857,20 @@ def score_clusters(
 ) -> Dict[str, Dict[str, Any]]:
     """
     Pillars, final score, hard-gate ``reject_reasons`` and ``quality_reasons`` per cluster.
-    With ``enrich`` missing CJ, 1688 and trend data is fetched (paid Apify runs and CJ quota);
+    With ``enrich`` missing 1688 and trend data is fetched (paid Apify runs);
     otherwise local data and caches only.
     """
     cfg = load_scoring_config()
     brands = _blocked_brands(cfg)
     results = evaluate_clusters(
-        cluster_ids, fetch_trends=enrich, fetch_cj=enrich, fetch_freight=enrich, fetch_1688=enrich, now=now,
+        cluster_ids, fetch_trends=enrich, fetch_1688=enrich, now=now,
         country=country,
     )
-    trademark = bool(cfg["final"].get("block_trademark_symbols"))
     for r in results.values():
         r.update(final_score(r["pillars"], cfg))
         r["reject_reasons"] = gate_reasons(
             r["title"], r["pillars"], brands,
-            blocked_terms=_blocked_terms(cfg, r["category"], r["title"]), trademark=trademark,
+            blocked_terms=_blocked_terms(cfg, r["category"], r["title"]),
             brand_store_only=bool(r.get("brand_store_only")),
         )
         r["quality_reasons"] = quality_reasons(r, cfg)
@@ -986,7 +921,7 @@ class Selection:
 
     picked: List[Dict[str, Any]] = field(default_factory=list)
     judged: int = 0       # candidates that passed the gates and were judged on their data
-    fetched: int = 0      # of those, how many had missing data fetched (CJ quota, paid Apify runs)
+    fetched: int = 0      # of those, how many had missing data fetched (paid Apify runs)
     dropped: List[Dict[str, Any]] = field(default_factory=list)  # {"cluster_id", "title", "reasons"}
     gated: int = 0        # rejected by the hard gates before any lookup (brand, no velocity, ...)
     seen: int = 0         # already shown to or rejected by this user
@@ -1107,7 +1042,7 @@ def _enrich_state_path() -> Path:
 
 def enrich_category_if_due(category: str, now: Optional[datetime] = None) -> Optional[int]:
     """
-    Fetch missing trend/CJ/1688 data for the top candidates of ``category``, at most once per
+    Fetch missing trend/1688 data for the top candidates of ``category``, at most once per
     UTC day. Returns how many of those top candidates now have a margin, or ``None`` when
     nothing was run (disabled, category not configured, already done today).
     """
@@ -1170,7 +1105,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--top", type=int, default=10)
     parser.add_argument("--explain", action="store_true", help="hər bölməni sübut linkləri ilə göstər")
     parser.add_argument("--enrich", type=int, default=0, metavar="N",
-                        help="top N namizəd üçün trend/CJ/1688 datasını çək (ödənişli Apify, CJ kvotası)")
+                        help="top N namizəd üçün trend/1688 datasını çək (ödənişli Apify)")
     parser.add_argument("--select", action="store_true",
                         help="Agent 1-in seçimini yalnız keşdəki datayla göstər (pulsuz)")
     parser.add_argument("--country", default="US",

@@ -19,6 +19,7 @@ Defines the full workflow graph:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime
@@ -86,7 +87,7 @@ def _score_lines(product: Dict[str, Any]) -> List[str]:
     multiple, retail = product.get("margin_multiple"), product.get("retail_price_usd")
     landed = product.get("landed_cost_usd")
     if multiple and retail and landed:
-        cost_note = "maya CJ-dən" if product.get("margin_verified") else "maya 1688 oxşar şəklindən təxmindir"
+        cost_note = "maya 1688 oxşar şəklindən təxmindir"
         retail_note = _RETAIL_NOTES.get(product.get("retail_source"), "")
         note = ", ".join(n for n in (cost_note, retail_note) if n)
         lines.append(f"💰 Marja: satış ${retail:.2f} / maya ${landed:.2f} = {multiple}x ({note})")
@@ -269,6 +270,7 @@ def _build_supplier_from_link(
     product: Dict[str, Any],
     base_supplier: Optional[Dict[str, Any]] = None,
     margin_mult: float = 3.5,
+    target_country: str = "US",
 ) -> Dict[str, Any]:
     """
     Build normalized supplier + unit_economics record from a user-supplied URL:
@@ -329,7 +331,7 @@ def _build_supplier_from_link(
         sup["ae_product_id"] = ae_pid
         sup["cj_pid"] = ""
         sup["cj_vid"] = ""
-        detail = get_aliexpress_ds_product_detail(ae_pid, target_country="US")
+        detail = get_aliexpress_ds_product_detail(ae_pid, target_country=target_country)
         if detail:
             sup["supplier_name"] = f"AliExpress DS — {detail.get('store_name') or prod_name[:32]}"
             sup["product_name"] = detail.get("name") or prod_name
@@ -372,6 +374,7 @@ def human_approval_supplier(state: ECommerceState) -> dict:
     product = dict(state.get("selected_product") or {})
     product_name = product.get("name", "Məhsul")
     margin_mult = float(product.get("estimated_margin_multiplier", 3.5) or 3.5)
+    target_country = str(state.get("target_country") or "US").strip().upper() or "US"
 
     decision = interrupt({
         "step": "supplier_approval",
@@ -389,10 +392,14 @@ def human_approval_supplier(state: ECommerceState) -> dict:
     manual_link = ""
     backup_link = ""
     auto_failover = True
+    manual_cost_usd = None
+    manual_price_cny = None
     if isinstance(decision, dict):
         decision_str = str(decision.get("decision", "approved")).strip().lower()
         manual_link = str(decision.get("manual_link") or "").strip()
         backup_link = str(decision.get("backup_link") or "").strip()
+        manual_cost_usd = decision.get("manual_cost_usd")
+        manual_price_cny = decision.get("manual_price_cny")
         if "auto_failover" in decision:
             auto_failover = bool(decision.get("auto_failover"))
     else:
@@ -453,10 +460,54 @@ def human_approval_supplier(state: ECommerceState) -> dict:
 
     elif manual_link and decision_str.startswith("approved"):
         updates["logs"].append(f"🔗 1-ci Tədarükçü linki emal edilir: {manual_link}")
-        supplier = _build_supplier_from_link(manual_link, product, base_supplier=supplier, margin_mult=margin_mult)
+        supplier = _build_supplier_from_link(
+            manual_link,
+            product,
+            base_supplier=supplier,
+            margin_mult=margin_mult,
+            target_country=target_country,
+        )
         economics = dict(supplier.get("unit_economics") or economics)
         if detect_sourcing_channel(supplier, manual_link) == "1688_yunexpress":
             updates["logs"].append("🚚 1688 -> HyperSKU/SourcinBox 3PL -> YunExpress -> Müştəri sistemi aktivləşdirildi.")
+
+    # Apply explicit manual cost override if user provided USD or CNY cost, or prevent None economics leakage
+    if decision_str.startswith("approved") or decision_str == "search_1688_image":
+        from agents.sourcing import compute_unit_economics
+
+        if manual_cost_usd not in (None, ""):
+            try:
+                c_val = float(manual_cost_usd)
+                if c_val > 0:
+                    ship_val = float(economics.get("shipping_cost") or 5.20)
+                    economics = compute_unit_economics(c_val, ship_val, margin_mult=margin_mult)
+                    supplier["unit_economics"] = economics
+                    supplier["is_live_verified"] = True
+            except (TypeError, ValueError):
+                pass
+        elif manual_price_cny not in (None, ""):
+            try:
+                cny_val = float(manual_price_cny)
+                if cny_val > 0:
+                    from tools.cargo_3pl import calculate_1688_yunexpress_landed_cost
+                    fx = get_live_fx_rates()
+                    landed = calculate_1688_yunexpress_landed_cost(cny_val, fx_cny_per_usd=float(fx.get("CNY") or 7.15))
+                    economics = compute_unit_economics(landed["product_cost"], landed["shipping_cost"], margin_mult=margin_mult)
+                    supplier["price_cny"] = cny_val
+                    supplier["unit_economics"] = economics
+                    supplier["is_live_verified"] = True
+            except (TypeError, ValueError):
+                pass
+
+        if economics.get("selling_price") is None or economics.get("product_cost") is None:
+            est_ship = float(economics.get("shipping_cost") or 4.80)
+            economics = compute_unit_economics(8.50, est_ship, margin_mult=margin_mult)
+            economics["is_estimated"] = True
+            supplier["unit_economics"] = economics
+            updates["logs"].append(
+                f"⚠️ Canlı topdansatış qiyməti olmadığı üçün təhlükəsiz baza iqtisadiyyatı tətbiq edildi "
+                f"(Maya: $8.50 + Karqo: ${est_ship:.2f} -> Satış: ${economics['selling_price']:.2f})."
+            )
 
     backup_supplier: Optional[Dict[str, Any]] = None
     if backup_link and decision_str.startswith("approved"):
@@ -466,6 +517,7 @@ def human_approval_supplier(state: ECommerceState) -> dict:
             product,
             base_supplier={"supplier_name": "Ehtiyat Tədarükçü (#2)", "chinese_keywords": supplier.get("chinese_keywords", "")},
             margin_mult=margin_mult,
+            target_country=target_country,
         )
 
     all_for_watch = [s for s in suppliers_list]
@@ -719,6 +771,7 @@ def _archive_winning_product(state: ECommerceState) -> tuple[List[Dict[str, Any]
     store_config = dict(state.get("store_config") or store.get("store_config") or {})
     brand = dict(state.get("brand_identity") or state.get("brand") or {})
 
+    user_id = str(state.get("user_id") or "default_user").strip() or "default_user"
     existing_catalog = [dict(c) for c in (state.get("winning_catalog") or []) if isinstance(c, dict)]
     prod_name = str(product.get("name") or (store.get("copy") or {}).get("product_title") or "Uğurlu Məhsul").strip()
     brand_name = str(
@@ -730,12 +783,15 @@ def _archive_winning_product(state: ECommerceState) -> tuple[List[Dict[str, Any]
 
     item_id = f"win_{uuid.uuid4().hex[:10]}"
     for cur in existing_catalog:
-        if str((cur.get("product") or {}).get("name") or "").strip().lower() == prod_name.lower():
+        if str((cur.get("product") or {}).get("name") or "").strip().lower() == prod_name.lower() and (
+            (cur.get("user_id") or user_id) == user_id
+        ):
             item_id = cur.get("id") or item_id
             break
 
     entry = {
         "id": item_id,
+        "user_id": user_id,
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "status": "winning_product",
         "brand_name": brand_name,
@@ -1133,14 +1189,8 @@ def route_after_creative_approval(state: ECommerceState) -> Literal["media_buyin
     return "media_buying" if _last_decision(state).startswith("approved") else "human_approval_video_sources"
 
 
-def route_monitoring(state: ECommerceState) -> Literal["monitoring", "__end__"]:
-    """Keep monitoring loop going while ROAS is being tracked."""
-    metrics = state.get("ad_metrics", [])
-    if metrics:
-        latest = metrics[-1] if isinstance(metrics[-1], dict) else {}
-        roas = latest.get("roas", 0)
-        if roas > 0:
-            return "__end__"
+def route_monitoring(state: ECommerceState) -> Literal["__end__"]:
+    """Terminal monitoring check edge."""
     return "__end__"
 
 
@@ -1151,6 +1201,7 @@ def build_pipeline(
     tools_map: Dict[str, list] | None = None,
     settings: Any = None,
     model: str = "gemini-3.5-flash-lite",
+    checkpointer: Any = None,
 ) -> Any:
     """
     Build and compile the 2-Stage LangGraph pipeline:
@@ -1340,15 +1391,11 @@ def build_pipeline(
 
     # Stage 2 Final: Agent 6 Media Buying → Monitoring → END
     graph.add_edge("media_buying", "monitoring")
-    graph.add_conditional_edges(
-        "monitoring",
-        route_monitoring,
-        {"monitoring": "monitoring", "__end__": END},
-    )
+    graph.add_edge("monitoring", END)
 
     # ── Compile with checkpointer ──
-    checkpointer = MemorySaver()
-    compiled = graph.compile(checkpointer=checkpointer)
+    eff_checkpointer = checkpointer if checkpointer is not None else MemorySaver()
+    compiled = graph.compile(checkpointer=eff_checkpointer)
 
     logger.info("✅ E-Commerce 2-Stage pipeline compiled successfully (Stage 1 Catalog Loop + Stage 2 Parallel Agent 4+5 → Agent 6).")
     return compiled

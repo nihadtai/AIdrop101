@@ -1,0 +1,508 @@
+[
+ {
+  "ad_archive_id": "1477420840930059",
+  "collation_count": 2,
+  "collation_id": "1348556670328155",
+  "is_active": true,
+  "page_id": "9300389860",
+  "page_is_deleted": false,
+  "snapshot": {
+   "branded_content": null,
+   "page_id": "9300389860",
+   "page_is_deleted": false,
+   "page_profile_uri": "https://www.facebook.com/theograceco/",
+   "root_reshared_post": null,
+   "byline": null,
+   "disclaimer_label": null,
+   "page_name": "Theo Grace",
+   "page_profile_picture_url": "https://scontent.example/fbcdn/trimmed.jpg",
+   "event": null,
+   "caption": "www.theograce.com",
+   "cta_text": "Shop now",
+   "cards": [],
+   "body": {
+    "text": "The perfect gift for the woman you love. A personalized heart name pendant, handmade just for her.\n\n✅ 71K+ Reviews on Trust Pilot\n✅ Handmade Per Order\n✅ Free 100-Day Returns\n✅ Free Shipping\n\nGet yours today and make her feel special!"
+   },
+   "cta_type": "SHOP_NOW",
+   "display_format": "VIDEO",
+   "link_description": "Free Shipping & Returns For US Orders!",
+   "link_url": "https://www.theograce.com/products/charming-heart-necklace-with-engraved-beads-in-18k-gold-vermeil",
+   "images": [],
+   "page_categories": [
+    "Shopping"
+   ],
+   "page_like_count": 5446274,
+   "title": "Show Her She’s the Heart of The Family💖",
+   "videos": [
+    {
+     "video_hd_url": "https://scontent.example/fbcdn/trimmed.jpg",
+     "video_preview_image_url": "https://scontent.example/fbcdn/trimmed.jpg",
+     "video_sd_url": "https://scontent.example/fbcdn/trimmed.jpg",
+     "watermarked_video_hd_url": null,
+     "watermarked_video_sd_url": null
+    }
+   ],
+   "is_reshared": false,
+   "extra_links": [],
+   "extra_texts": [],
+   "extra_images": [],
+   "extra_videos": [],
+   "country_iso_code": null,
+   "brazil_tax_id": null,
+   "additional_info": null,
+   "ec_certificates": []
+  },
+  "has_user_reported": false,
+  "report_count": null,
+  "menu_items": [],
+  "state_media_run_label": null,
+  "page_name": "Theo Grace",
+  "impressions_with_index": {
+   "impressions_text": null,
+   "impressions_index": -1
+  },
+  "gated_type": "ELIGIBLE",
+  "categories": [
+   "UNKNOWN"
+  ],
+  "is_aaa_eligible": false,
+  "contains_digital_created_media": false,
+  "reach_estimate": null,
+  "currency": "",
+  "spend": null,
+  "end_date": 1796544000,
+  "publisher_platform": [
+   "FACEBOOK",
+   "INSTAGRAM",
+   "WHATSAPP",
+   "THREADS"
+  ],
+  "start_date": 1793516400,
+  "contains_sensitive_content": false,
+  "total_active_time": null,
+  "regional_regulation_data": {
+   "finserv": {
+    "is_deemed_finserv": false,
+    "is_limited_delivery": false
+   },
+   "tw_anti_scam": {
+    "is_limited_delivery": false
+   }
+  },
+  "hide_data_status": "NONE",
+  "fev_info": null,
+  "ad_id": null,
+  "targeted_or_reached_countries": [],
+  "url": "https://www.facebook.com/ads/library/?active_status=active&ad_type=all&country=US&q=kitchen%20gadget&search_type=keyword_unordered&media_type=all",
+  "total": 14146,
+  "position": 2,
+  "ads_count": 1,
+  "start_date_formatted": "2026-11-01 07:00:00",
+  "end_date_formatted": "2026-12-06 08:00:00",
+  "ad_library_url": "https://www.facebook.com/ads/library/?id=1477420840930059"
+ },
+ {
+  "ad_archive_id": "1866561477329058",
+  "collation_count": 1,
+  "collation_id": "1297254458909326",
+  "is_active": true,
+  "page_id": "100497905495983",
+  "page_is_deleted": false,
+  "snapshot": {
+   "branded_content": null,
+   "page_id": "100497905495983",
+   "page_is_deleted": false,
+   "page_profile_uri": "https://www.facebook.com/100066935780668/",
+   "root_reshared_post": null,
+   "byline": null,
+   "disclaimer_label": null,
+   "page_name": "LivoWish",
+   "page_profile_picture_url": "https://scontent.example/fbcdn/trimmed.jpg",
+   "event": null,
+   "caption": "livowish.com",
+   "cta_text": "Shop now",
+   "cards": [],
+   "body": {
+    "text": "Meal prep faster! Wireless & portable, perfect for fresh salads & clean eating."
+   },
+   "cta_type": "SHOP_NOW",
+   "display_format": "VIDEO",
+   "link_description": "Watch Demo",
+   "link_url": "https://livowish.com/products/portable-mini-food-chopper",
+   "images": [],
+   "page_categories": [
+    "网站"
+   ],
+   "page_like_count": 12625,
+   "title": "Start 2026 Healthy 🥗",
+   "videos": [
+    {
+     "video_hd_url": "https://scontent.example/fbcdn/trimmed.jpg",
+     "video_preview_image_url": "https://scontent.example/fbcdn/trimmed.jpg",
+     "video_sd_url": "https://scontent.example/fbcdn/trimmed.jpg",
+     "watermarked_video_hd_url": null,
+     "watermarked_video_sd_url": null
+    }
+   ],
+   "is_reshared": false,
+   "extra_links": [],
+   "extra_texts": [],
+   "extra_images": [],
+   "extra_videos": [],
+   "country_iso_code": null,
+   "brazil_tax_id": null,
+   "additional_info": null,
+   "ec_certificates": []
+  },
+  "has_user_reported": false,
+  "report_count": null,
+  "menu_items": [],
+  "state_media_run_label": null,
+  "page_name": "LivoWish",
+  "impressions_with_index": {
+   "impressions_text": null,
+   "impressions_index": -1
+  },
+  "gated_type": "ELIGIBLE",
+  "categories": [
+   "UNKNOWN"
+  ],
+  "is_aaa_eligible": false,
+  "contains_digital_created_media": false,
+  "reach_estimate": null,
+  "currency": "",
+  "spend": null,
+  "end_date": 1796544000,
+  "publisher_platform": [
+   "FACEBOOK",
+   "INSTAGRAM",
+   "AUDIENCE_NETWORK",
+   "MESSENGER",
+   "THREADS"
+  ],
+  "start_date": 1773903600,
+  "contains_sensitive_content": false,
+  "total_active_time": null,
+  "regional_regulation_data": {
+   "finserv": {
+    "is_deemed_finserv": false,
+    "is_limited_delivery": false
+   },
+   "tw_anti_scam": {
+    "is_limited_delivery": false
+   }
+  },
+  "hide_data_status": "NONE",
+  "fev_info": null,
+  "ad_id": null,
+  "targeted_or_reached_countries": [],
+  "url": "https://www.facebook.com/ads/library/?active_status=active&ad_type=all&country=US&q=kitchen%20gadget&search_type=keyword_unordered&media_type=all",
+  "total": 14146,
+  "position": 11,
+  "ads_count": 1,
+  "start_date_formatted": "2026-03-19 07:00:00",
+  "end_date_formatted": "2026-12-06 08:00:00",
+  "ad_library_url": "https://www.facebook.com/ads/library/?id=1866561477329058"
+ },
+ {
+  "ad_archive_id": "1832782741330763",
+  "collation_count": 1,
+  "collation_id": "1477594734202791",
+  "is_active": true,
+  "page_id": "20534666726",
+  "page_is_deleted": false,
+  "snapshot": {
+   "branded_content": null,
+   "page_id": "20534666726",
+   "page_is_deleted": false,
+   "page_profile_uri": "https://www.facebook.com/FoodNetwork/",
+   "root_reshared_post": null,
+   "byline": null,
+   "disclaimer_label": null,
+   "page_name": "Food Network",
+   "page_profile_picture_url": "https://scontent.example/fbcdn/trimmed.jpg",
+   "event": null,
+   "caption": "www.amazon.com",
+   "cta_text": "Shop now",
+   "cards": [],
+   "body": {
+    "text": "This Spherificator turns foods (think balsamic vinegar, coffee and MORE) into mini edible pearls! ⁠Find this and more on our kitchen gadget shopping list!"
+   },
+   "cta_type": "SHOP_NOW",
+   "display_format": "VIDEO",
+   "link_description": null,
+   "link_url": "https://www.amazon.com/shop/foodnetwork/list/39R8OUOV4JYD9?tag=fnpaid-20&ascsubtag=srctok-25e6f3577fd1c6c4&btn_type=pt&btn_ref=srctok-25e6f3577fd1c6c4&ccs_id=cb75f9ed-5df1-4c4b-b85e-9376fd15c7e9",
+   "images": [],
+   "page_categories": [
+    "TV network"
+   ],
+   "page_like_count": 32632497,
+   "title": "Kitchen Favorites, All in One Place",
+   "videos": [
+    {
+     "video_hd_url": "https://scontent.example/fbcdn/trimmed.jpg",
+     "video_preview_image_url": "https://scontent.example/fbcdn/trimmed.jpg",
+     "video_sd_url": "https://scontent.example/fbcdn/trimmed.jpg",
+     "watermarked_video_hd_url": null,
+     "watermarked_video_sd_url": null
+    }
+   ],
+   "is_reshared": false,
+   "extra_links": [],
+   "extra_texts": [],
+   "extra_images": [],
+   "extra_videos": [],
+   "country_iso_code": null,
+   "brazil_tax_id": null,
+   "additional_info": null,
+   "ec_certificates": []
+  },
+  "has_user_reported": false,
+  "report_count": null,
+  "menu_items": [],
+  "state_media_run_label": null,
+  "page_name": "Food Network",
+  "impressions_with_index": {
+   "impressions_text": null,
+   "impressions_index": -1
+  },
+  "gated_type": "ELIGIBLE",
+  "categories": [
+   "UNKNOWN"
+  ],
+  "is_aaa_eligible": false,
+  "contains_digital_created_media": false,
+  "reach_estimate": null,
+  "currency": "",
+  "spend": null,
+  "end_date": 1796544000,
+  "publisher_platform": [
+   "FACEBOOK",
+   "INSTAGRAM"
+  ],
+  "start_date": 1794297600,
+  "contains_sensitive_content": false,
+  "total_active_time": null,
+  "regional_regulation_data": {
+   "finserv": {
+    "is_deemed_finserv": false,
+    "is_limited_delivery": false
+   },
+   "tw_anti_scam": {
+    "is_limited_delivery": false
+   }
+  },
+  "hide_data_status": "NONE",
+  "fev_info": null,
+  "ad_id": null,
+  "targeted_or_reached_countries": [],
+  "url": "https://www.facebook.com/ads/library/?active_status=active&ad_type=all&country=US&q=kitchen%20gadget&search_type=keyword_unordered&media_type=all",
+  "total": 14146,
+  "position": 5,
+  "ads_count": 1,
+  "start_date_formatted": "2026-11-10 08:00:00",
+  "end_date_formatted": "2026-12-06 08:00:00",
+  "ad_library_url": "https://www.facebook.com/ads/library/?id=1832782741330763"
+ },
+ {
+  "ad_archive_id": "715317664380606",
+  "collation_count": 1,
+  "collation_id": "1040514848015087",
+  "is_active": true,
+  "page_id": "1971938043082461",
+  "page_is_deleted": false,
+  "snapshot": {
+   "branded_content": null,
+   "page_id": "1971938043082461",
+   "page_is_deleted": false,
+   "page_profile_uri": "https://www.facebook.com/arinsolangeathome/",
+   "root_reshared_post": null,
+   "byline": null,
+   "disclaimer_label": null,
+   "page_name": "Arin Solange at Home",
+   "page_profile_picture_url": "https://scontent.example/fbcdn/trimmed.jpg",
+   "event": null,
+   "caption": "instagram.com",
+   "cta_text": "Visit Instagram profile",
+   "cards": [],
+   "body": {
+    "text": "Alright my favorite little gadget is back - here are some of my other favorite kitchen gadgets for prepping food for my busy fam! 🩷🩷\n\nLike + Comment KITCHEN FAVORITES for the items in the video \n\nOr find the items on my AMZ storefront under the ‘Kitchen Favorites’ Storefront List\n.\n.\n.\n#amazonhome #"
+   },
+   "cta_type": "VIEW_INSTAGRAM_PROFILE",
+   "display_format": "VIDEO",
+   "link_description": null,
+   "link_url": "http://instagram.com/arinsolange",
+   "images": [],
+   "page_categories": [
+    "Personal blog"
+   ],
+   "page_like_count": 605570,
+   "title": null,
+   "videos": [
+    {
+     "video_hd_url": "https://scontent.example/fbcdn/trimmed.jpg",
+     "video_preview_image_url": "https://scontent.example/fbcdn/trimmed.jpg",
+     "video_sd_url": "https://scontent.example/fbcdn/trimmed.jpg",
+     "watermarked_video_hd_url": "",
+     "watermarked_video_sd_url": ""
+    }
+   ],
+   "is_reshared": false,
+   "extra_links": [],
+   "extra_texts": [],
+   "extra_images": [],
+   "extra_videos": [],
+   "country_iso_code": null,
+   "brazil_tax_id": null,
+   "additional_info": null,
+   "ec_certificates": []
+  },
+  "has_user_reported": false,
+  "report_count": null,
+  "menu_items": [],
+  "state_media_run_label": null,
+  "page_name": "Arin Solange at Home",
+  "impressions_with_index": {
+   "impressions_text": null,
+   "impressions_index": -1
+  },
+  "gated_type": "ELIGIBLE",
+  "categories": [
+   "UNKNOWN"
+  ],
+  "is_aaa_eligible": false,
+  "contains_digital_created_media": false,
+  "reach_estimate": null,
+  "currency": "",
+  "spend": null,
+  "end_date": 1796544000,
+  "publisher_platform": [
+   "FACEBOOK",
+   "INSTAGRAM"
+  ],
+  "start_date": 1747810800,
+  "contains_sensitive_content": false,
+  "total_active_time": null,
+  "regional_regulation_data": {
+   "finserv": {
+    "is_deemed_finserv": false,
+    "is_limited_delivery": false
+   },
+   "tw_anti_scam": {
+    "is_limited_delivery": false
+   }
+  },
+  "hide_data_status": "NONE",
+  "fev_info": null,
+  "ad_id": null,
+  "targeted_or_reached_countries": [],
+  "url": "https://www.facebook.com/ads/library/?active_status=active&ad_type=all&country=US&q=kitchen%20gadget&search_type=keyword_unordered&media_type=all",
+  "total": 14146,
+  "position": 4,
+  "ads_count": 1,
+  "start_date_formatted": "2025-05-21 07:00:00",
+  "end_date_formatted": "2026-12-06 08:00:00",
+  "ad_library_url": "https://www.facebook.com/ads/library/?id=715317664380606"
+ },
+ {
+  "ad_archive_id": "1667307158176555",
+  "collation_count": 2,
+  "collation_id": "1489827599395425",
+  "is_active": true,
+  "page_id": "107682877327019",
+  "page_is_deleted": false,
+  "snapshot": {
+   "branded_content": null,
+   "page_id": "107682877327019",
+   "page_is_deleted": false,
+   "page_profile_uri": "https://www.facebook.com/SavewithChelsea/",
+   "root_reshared_post": null,
+   "byline": "",
+   "disclaimer_label": null,
+   "page_name": "Save With Chelsea",
+   "page_profile_picture_url": "https://scontent.example/fbcdn/trimmed.jpg",
+   "event": null,
+   "caption": null,
+   "cta_text": null,
+   "cards": [],
+   "body": {
+    "text": "Listen, if there’s one kitchen gadget that’s worth your money… it’s this one. So good I got two. 😂🙌"
+   },
+   "cta_type": null,
+   "display_format": "VIDEO",
+   "link_description": null,
+   "link_url": null,
+   "images": [],
+   "page_categories": [
+    "Blogger"
+   ],
+   "page_like_count": 59202,
+   "title": null,
+   "videos": [
+    {
+     "video_hd_url": "https://scontent.example/fbcdn/trimmed.jpg",
+     "video_preview_image_url": "https://scontent.example/fbcdn/trimmed.jpg",
+     "video_sd_url": "https://scontent.example/fbcdn/trimmed.jpg",
+     "watermarked_video_hd_url": null,
+     "watermarked_video_sd_url": null
+    }
+   ],
+   "is_reshared": false,
+   "extra_links": [],
+   "extra_texts": [],
+   "extra_images": [],
+   "extra_videos": [],
+   "country_iso_code": null,
+   "brazil_tax_id": null,
+   "additional_info": null,
+   "ec_certificates": []
+  },
+  "has_user_reported": false,
+  "report_count": null,
+  "menu_items": [],
+  "state_media_run_label": null,
+  "page_name": "Save With Chelsea",
+  "impressions_with_index": {
+   "impressions_text": null,
+   "impressions_index": -1
+  },
+  "gated_type": "ELIGIBLE",
+  "categories": [
+   "UNKNOWN"
+  ],
+  "is_aaa_eligible": false,
+  "contains_digital_created_media": false,
+  "reach_estimate": null,
+  "currency": "",
+  "spend": null,
+  "end_date": 1796544000,
+  "publisher_platform": [
+   "FACEBOOK",
+   "INSTAGRAM",
+   "AUDIENCE_NETWORK"
+  ],
+  "start_date": 1793606400,
+  "contains_sensitive_content": false,
+  "total_active_time": null,
+  "regional_regulation_data": {
+   "finserv": {
+    "is_deemed_finserv": false,
+    "is_limited_delivery": false
+   },
+   "tw_anti_scam": {
+    "is_limited_delivery": false
+   }
+  },
+  "hide_data_status": "NONE",
+  "fev_info": null,
+  "ad_id": null,
+  "targeted_or_reached_countries": [],
+  "url": "https://www.facebook.com/ads/library/?active_status=active&ad_type=all&country=US&q=kitchen%20gadget&search_type=keyword_unordered&media_type=all",
+  "total": 14146,
+  "position": 17,
+  "ads_count": 1,
+  "start_date_formatted": "2026-11-02 08:00:00",
+  "end_date_formatted": "2026-12-06 08:00:00",
+  "ad_library_url": "https://www.facebook.com/ads/library/?id=1667307158176555"
+ }
+]

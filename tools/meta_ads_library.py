@@ -1,0 +1,339 @@
+"""
+Meta Ad Library: products advertised on Facebook and Instagram
+==============================================================
+
+``discover(category)`` searches the Meta Ad Library for active ads of a category (Facebook and
+Instagram placements) with the Apify actor ``curious_coder/facebook-ads-library-scraper`` and
+turns them into two things:
+
+* **products**: an ad that lands on a Shopify product page (``/products/<handle>``) is read from
+  the store's public ``/products/<handle>.json`` (title, price, image, free). Ads of one product
+  are merged and recorded as a ``meta_ad`` observation: ``views`` = active ads (with their
+  variations), ``posted_at`` = start of the oldest active ad, ``origin`` = the store.
+* **stores**: every advertiser domain goes to ``shopify_store_validator.consider_candidates``,
+  which keeps the dropshipping stores among them (``data/radar/discovered_stores.json``).
+
+Ads landing elsewhere (a /pages/ funnel, a marketplace, an app) still bring their store as a
+candidate, but no product: their headline alone is too vague to name one.
+
+A category is searched at most once per ``ttl_hours``, ``queries_per_run`` queries in turn from
+``meta.discovery.queries.<category>``; every query costs ``ads_per_query`` dataset items.
+
+    python -m tools.meta_ads_library --discover kitchen [--max 30]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import re
+import sys
+import threading
+import urllib.parse
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+from tools import apify_adapter, radar_common, radar_history, shopify_store_validator
+from tools.radar_common import PoliteSession
+
+logger = logging.getLogger(__name__)
+
+DEFAULTS: Dict[str, Any] = {
+    "enabled": True,
+    "actor": "curious_coder~facebook-ads-library-scraper",
+    "country": "US",
+    "ads_per_query": 30,
+    "queries_per_run": 2,
+    "ttl_hours": 96,
+    "retry_after_hours": 12,
+    "start_usd": 0.00005,
+    "per_result_usd": 0.00075,
+    "timeout_s": 300,
+    "queries": {},
+}
+
+_LOCK = threading.Lock()
+_PRODUCT_PATH = re.compile(r"/products/([a-z0-9][a-z0-9\-_%.]*)", re.I)
+
+
+def discovery_config() -> Dict[str, Any]:
+    return {**DEFAULTS, **(radar_common.load_radar_config().get("meta", {}).get("discovery") or {})}
+
+
+def is_available() -> bool:
+    return bool(discovery_config().get("enabled")) and bool(apify_adapter.get_token())
+
+
+def library_url(query: str, country: str = "US") -> str:
+    """Ad Library search of active ads, all ad types and media, by keyword."""
+    params = {
+        "active_status": "active", "ad_type": "all", "country": country, "q": query,
+        "search_type": "keyword_unordered", "media_type": "all",
+    }
+    return "https://www.facebook.com/ads/library/?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+
+
+# ──────────────────────────── ONE AD ─────────────────────────────────────────
+
+def _iso_from_unix(value: Any) -> Optional[str]:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return datetime.fromtimestamp(float(value), tz=timezone.utc).replace(microsecond=0).isoformat()
+    return None
+
+
+def _first_image(snapshot: Dict[str, Any]) -> str:
+    for img in snapshot.get("images") or []:
+        url = img.get("original_image_url") or img.get("resized_image_url")
+        if url:
+            return str(url)
+    for vid in snapshot.get("videos") or []:
+        if vid.get("video_preview_image_url"):
+            return str(vid["video_preview_image_url"])
+    for card in snapshot.get("cards") or []:
+        url = card.get("original_image_url") or card.get("resized_image_url") or card.get("video_preview_image_url")
+        if url:
+            return str(url)
+    return ""
+
+
+def normalise_ad(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """One actor dataset row -> the fields used here; ``None`` for inactive or unusable rows."""
+    if not isinstance(row, dict) or row.get("is_active") is False:
+        return None
+    snap = row.get("snapshot") or {}
+    cards = snap.get("cards") or []
+    landing = str(snap.get("link_url") or next((c.get("link_url") for c in cards if c.get("link_url")), "") or "")
+    domain = shopify_store_validator.normalise_domain(landing) or shopify_store_validator.normalise_domain(
+        str(snap.get("caption") or "")
+    )
+    platforms = sorted({str(p).lower() for p in row.get("publisher_platform") or []} & {"facebook", "instagram"})
+    if not domain or not platforms:
+        return None
+    body = snap.get("body") or {}
+    match = _PRODUCT_PATH.search(urllib.parse.urlsplit(landing).path) if landing else None
+    return {
+        "ad_id": str(row.get("ad_archive_id") or row.get("ad_id") or ""),
+        "page_name": str(snap.get("page_name") or row.get("page_name") or ""),
+        "domain": domain,
+        "landing": landing,
+        "handle": urllib.parse.unquote(match.group(1)).lower() if match else "",
+        "started": _iso_from_unix(row.get("start_date")),
+        "variations": max(1, int(row.get("collation_count") or 1)),
+        "platforms": platforms,
+        "headline": str(snap.get("title") or next((c.get("title") for c in cards if c.get("title")), "") or ""),
+        "body": str(body.get("text") if isinstance(body, dict) else body or "")[:500],
+        "image": _first_image(snap),
+        "library_url": str(row.get("ad_library_url") or ""),
+    }
+
+
+def _age_days(iso: Optional[str], now: datetime) -> Optional[float]:
+    parsed = radar_common.parse_iso(iso)
+    return None if parsed is None else max(0.0, (now - parsed).total_seconds() / 86400)
+
+
+# ──────────────────────────── PRODUCTS ───────────────────────────────────────
+
+def fetch_shopify_product(domain: str, handle: str, http: PoliteSession) -> Optional[Dict[str, Any]]:
+    """Title, lowest price and first image of ``/products/<handle>.json``; ``None`` when not Shopify."""
+    try:
+        r = http.get(f"https://{domain}/products/{urllib.parse.quote(handle)}.json")
+        if r.status_code != 200 or "json" not in r.headers.get("content-type", ""):
+            return None
+        product = (r.json() or {}).get("product") or {}
+    except Exception as err:
+        logger.debug(f"Shopify product {domain}/{handle} not read: {err}")
+        return None
+    if not isinstance(product, dict):
+        return None
+    title = str(product.get("title") or "").strip()
+    if not title:
+        return None
+    prices = []
+    for v in product.get("variants") or []:
+        try:
+            prices.append(float(v.get("price") if isinstance(v, dict) else v))
+        except (TypeError, ValueError):
+            pass
+    image = ""
+    for img in [product.get("image")] + list(product.get("images") or []):
+        image = img.get("src", "") if isinstance(img, dict) else (img if isinstance(img, str) else "")
+        if image:
+            break
+    if image.startswith("//"):
+        image = "https:" + image
+    return {"title": title, "price": min(prices) if prices else None, "image": image}
+
+
+def product_category(title: str, searched: str) -> str:
+    """The category the title names (the searched one when it names it too, or names none)."""
+    votes = radar_common.category_votes([title])
+    if not votes or searched in votes:
+        return searched
+    return max(votes.items(), key=lambda kv: kv[1])[0]
+
+
+def group_products(ads: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Ads landing on a product page, merged per ``https://<domain>/products/<handle>``."""
+    groups: Dict[str, Dict[str, Any]] = {}
+    for ad in ads:
+        if not ad["handle"]:
+            continue
+        url = f"https://{ad['domain']}/products/{ad['handle']}"
+        g = groups.setdefault(url, {
+            "url": url, "domain": ad["domain"], "handle": ad["handle"], "ads": 0, "ad_ids": [],
+            "oldest_start": None, "platforms": set(), "pages": set(), "headline": ad["headline"], "image": ad["image"],
+        })
+        if ad["ad_id"] in g["ad_ids"]:
+            continue
+        g["ad_ids"].append(ad["ad_id"])
+        g["ads"] += ad["variations"]
+        g["platforms"].update(ad["platforms"])
+        g["pages"].add(ad["page_name"])
+        if ad["started"] and (g["oldest_start"] is None or ad["started"] < g["oldest_start"]):
+            g["oldest_start"] = ad["started"]
+    return groups
+
+
+# ──────────────────────────── DISCOVERY ──────────────────────────────────────
+
+def _queries_for(category: str, cfg: Dict[str, Any], start: int) -> List[str]:
+    queries = list((cfg.get("queries") or {}).get(category) or [f"{category} gadget"])
+    n = max(1, int(cfg["queries_per_run"]))
+    return [queries[(start + i) % len(queries)] for i in range(min(n, len(queries)))]
+
+
+def _fetch_ads(queries: List[str], cfg: Dict[str, Any], max_ads: int) -> List[Dict[str, Any]]:
+    total = max_ads * len(queries)
+    return apify_adapter.run_actor(
+        cfg["actor"],
+        {"urls": [{"url": library_url(q, cfg["country"])} for q in queries], "count": total,
+         "limitPerSource": max_ads, "scrapeAdDetails": False},
+        max_charge_usd=float(cfg["start_usd"]) + total * float(cfg["per_result_usd"]),
+        start_usd=float(cfg["start_usd"]),
+        per_result_usd=float(cfg["per_result_usd"]),
+        timeout_s=int(cfg["timeout_s"]),
+        purpose="meta_ads_discovery",
+    )
+
+
+def _hours_since(iso: Optional[str], now: datetime) -> float:
+    age = _age_days(iso, now)
+    return float("inf") if age is None else age * 24
+
+
+def discover(
+    category: str,
+    *,
+    force: bool = False,
+    max_ads: Optional[int] = None,
+    http: Optional[PoliteSession] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Search the category's next queries, record the advertised products and offer the advertiser
+    domains as dropship stores. Skipped (``{"ran": False, "reason"}``) while the last search is
+    younger than ``ttl_hours`` (or failed less than ``retry_after_hours`` ago) unless ``force``.
+    Raises nothing: an Apify failure is returned in ``error``.
+    """
+    cfg = discovery_config()
+    now = now or datetime.now(timezone.utc)
+    category = category.strip().lower()
+    snapshots = radar_common.SnapshotStore("meta_ads")
+    with _LOCK:
+        state = snapshots.load(category) or {}
+        if not force:
+            if _hours_since(state.get("fetched_at"), now) < float(cfg["ttl_hours"]):
+                return {"ran": False, "reason": "fresh", "category": category}
+            if state.get("last_error") and _hours_since(state.get("last_attempt_at"), now) < float(cfg["retry_after_hours"]):
+                return {"ran": False, "reason": "retry_later", "category": category, "error": state["last_error"]}
+        if not is_available():
+            return {"ran": False, "reason": "not_configured", "category": category}
+
+        start = int(state.get("next_query", 0))
+        queries = _queries_for(category, cfg, start)
+        now_iso = now.replace(microsecond=0).isoformat()
+        try:
+            rows = _fetch_ads(queries, cfg, int(max_ads or cfg["ads_per_query"]))
+        except apify_adapter.ApifyError as err:
+            logger.warning(f"Meta Ad Library search failed ({category}): {err}")
+            state.update(last_attempt_at=now_iso, last_error=str(err))
+            snapshots.save(category, state)
+            return {"ran": False, "reason": "error", "category": category, "error": str(err)}
+
+        ads = [ad for ad in (normalise_ad(r) for r in rows) if ad]
+        # paid data first: kept even if reading the stores below fails
+        state.update({"fetched_at": now_iso, "last_attempt_at": now_iso, "last_error": None, "last_ads": ads})
+        snapshots.save(category, state)
+        http = http or PoliteSession(min_delay_s=1.0, global_delay_s=0.6, use_browser_ua=False)
+        products = group_products([a for a in ads if shopify_store_validator.is_candidate_domain(a["domain"])])
+        observations = []
+        for url, g in products.items():
+            try:
+                product = fetch_shopify_product(g["domain"], g["handle"], http)
+            except Exception as err:  # one odd store must not lose the paid search
+                logger.warning(f"Advertised product {url} not read: {err}")
+                product = None
+            if not product:
+                continue
+            g.update(title=product["title"], price=product["price"], image=product["image"] or g["image"])
+            observations.append({
+                "source": "meta_ad", "item_key": url, "observed_at": now_iso, "origin": g["domain"],
+                "category": product_category(product["title"], category), "price": product["price"], "title": product["title"],
+                "image": g["image"], "url": url, "views": g["ads"], "posted_at": g["oldest_start"],
+            })
+        try:
+            recorded = radar_history.add_observations(observations)
+        except Exception as err:
+            logger.warning(f"Meta ad observations not recorded ({category}): {err}")
+            recorded = 0
+
+        candidates = sorted(
+            ({"domain": a["domain"], "category": category, "ad_started": a["started"],
+              "ad_url": a["landing"], "page_name": a["page_name"]} for a in ads),
+            key=lambda c: c["ad_started"] or "9999",
+        )
+        try:
+            stores = shopify_store_validator.consider_candidates(candidates, http=http, now=now)
+        except Exception as err:
+            logger.warning(f"Store discovery failed ({category}): {err}")
+            stores = {"error": f"{type(err).__name__}: {err}"}
+
+        state.update({
+            "next_query": (start + len(queries)) % max(1, len((cfg.get("queries") or {}).get(category) or [1])),
+            "queries": queries,
+            "ads": len(ads), "rows": len(rows),
+            "products": [
+                {k: (sorted(v) if isinstance(v, set) else v) for k, v in g.items() if k != "ad_ids"}
+                for g in products.values() if g.get("title")
+            ],
+        })
+        snapshots.save(category, state)
+    return {
+        "ran": True, "category": category, "queries": queries, "rows": len(rows), "ads": len(ads),
+        "products": len(observations), "recorded": recorded, "stores": stores,
+    }
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Meta Ad Library: FB/IG reklamlarından məhsul və mağaza kəşfi")
+    parser.add_argument("--discover", required=True, metavar="KATEQORİYA")
+    parser.add_argument("--max", type=int, help="hər sorğu üçün reklam sayı")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(radar_common.PROJECT_ROOT / ".env")
+    except ImportError:
+        pass
+    result = discover(args.discover, force=True, max_ads=args.max)
+    print(json.dumps(result, ensure_ascii=False, indent=1, default=str))
+    return 0 if result.get("ran") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

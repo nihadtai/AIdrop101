@@ -214,11 +214,11 @@ def test_fewer_candidates_are_not_filled_and_empty_radar_fails(isolated_pool):
 
 def test_candidates_without_a_margin_are_not_offered_and_the_log_says_why(isolated_pool):
     isolated_pool[1]["pillars"]["margin"] = ws.PillarResult(details={"missing": "retail"})
-    isolated_pool[2]["confidence"] = 0.5  # stale data
+    isolated_pool[2]["final"] = 20.0  # below min_score
     res = _run(_make_agent([])[0])
     assert [p["radar_cluster_id"] for p in res["products"]] == ["cl_oil"]
     summary = next(log for log in res["logs"] if log.startswith("🔎"))
-    assert "1 namizəddə satış qiyməti tapılmadı" in summary and "1 namizəddə data əhatəsi azdır" in summary
+    assert "1 namizəddə satış qiyməti tapılmadı" in summary and "1 namizəddə bal aşağıdır" in summary
     assert any("marja 8.5x (təxmini)" in log for log in res["logs"])
 
 

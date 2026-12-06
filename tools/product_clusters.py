@@ -86,9 +86,13 @@ def _cluster_id(core: str, taken: Set[str]) -> str:
 def _excluded_terms() -> Dict[str, List[str]]:
     cfg = radar_common.load_radar_config()
     amazon, shopify = cfg.get("amazon", {}), cfg.get("shopify", {})
+    amazon_terms = list(amazon.get("exclude_brands", [])) + list(amazon.get("exclude_terms", []))
+    shopify_terms = list(shopify.get("exclude_terms", []))
     return {
-        "amazon": list(amazon.get("exclude_brands", [])) + list(amazon.get("exclude_terms", [])),
-        "shopify": list(shopify.get("exclude_terms", [])),
+        "amazon": amazon_terms,
+        "shopify": shopify_terms,
+        # TikTok, Instagram, Meta ads: the brand list and both term lists
+        "other": amazon_terms + [t for t in shopify_terms if t not in amazon_terms],
     }
 
 
@@ -123,7 +127,7 @@ def update_clusters() -> Dict[str, int]:
 
         for row in pending:
             title = row["title"] or ""
-            if radar_common.contains_any(title, blocked.get(row["source"], [])):
+            if radar_common.contains_any(title, blocked.get(row["source"], blocked["other"])):
                 continue
             core = core_title(title)
             tokens = _tokens(core)

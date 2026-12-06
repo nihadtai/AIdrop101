@@ -108,10 +108,16 @@ def register_supplier_watch(
     now_iso = datetime.now(timezone.utc).isoformat()
 
     with _get_conn() as conn:
-        conn.execute(
-            "UPDATE watched_suppliers SET status = 'REPLACED' WHERE product_name = ? AND status != 'REPLACED'",
-            (p_name,),
-        )
+        if sku_val:
+            conn.execute(
+                "UPDATE watched_suppliers SET status = 'REPLACED' WHERE (binding_sku = ? OR (binding_sku = '' AND product_name = ?)) AND status != 'REPLACED'",
+                (sku_val, p_name),
+            )
+        else:
+            conn.execute(
+                "UPDATE watched_suppliers SET status = 'REPLACED' WHERE product_name = ? AND status != 'REPLACED'",
+                (p_name,),
+            )
         cur = conn.execute(
             """
             INSERT INTO watched_suppliers (

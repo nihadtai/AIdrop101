@@ -67,12 +67,16 @@ def _get_conn() -> Iterator[sqlite3.Connection]:
                     cj_order_id TEXT,
                     tracking_number TEXT,
                     status TEXT NOT NULL,
+                    payment_status TEXT NOT NULL DEFAULT 'PAID',
                     api_message TEXT,
                     agent_pack_json TEXT,
                     created_at TEXT NOT NULL
                 )
                 """
             )
+            ord_cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+            if "payment_status" not in ord_cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'PAID'")
             with conn:
                 yield conn
         finally:
@@ -153,6 +157,7 @@ def place_automated_order(
     quantity: int = 1,
     order_type: str = "sample",
     pay_from_balance: bool = False,
+    payment_status: str = "PAID",
 ) -> Dict[str, Any]:
     """
     Unified Phase 3 Order Router:
@@ -162,6 +167,8 @@ def place_automated_order(
     Persists every order to SQLite (data/orders.db).
     """
     qty = max(1, int(quantity or 1))
+    norm_payment_status = str(payment_status or "PAID").strip().upper()
+    effective_pay_balance = bool(pay_from_balance) and norm_payment_status == "PAID"
     country_code = (shipping.get("country_code") or "US").upper()
     if country_code == "UK":
         country_code = "GB"
@@ -197,20 +204,24 @@ def place_automated_order(
     api_message = "Tədarük sifariş paketi hazırdır."
 
     if channel == "aliexpress_ds" and ae_pid:
-        ae_res = create_aliexpress_ds_order(
-            product_id=ae_pid,
-            sku_id=ae_sid,
-            shipping={**shipping, "country_code": country_code},
-            quantity=qty,
-            logistic_line=supplier.get("logistic_line") or "CAINIAO_STANDARD",
-        )
-        if ae_res.get("success"):
-            ext_order_id = f"AE:{ae_res.get('ae_order_id', '')}"
-            status = "AE_ORDER_CREATED"
-            api_message = ae_res.get("message") or "AliExpress DS sifarişi yaradıldı."
+        if norm_payment_status == "AWAITING_PAYMENT":
+            status = "AWAITING_PAYMENT_DRAFT"
+            api_message = "Müştəri ödənişi təsdiqlənənə qədər AliExpress DS sifarişi qaralama kimi saxlanıldı."
         else:
-            status = "AE_API_ERROR"
-            api_message = ae_res.get("error") or "AliExpress DS API sifariş xətası."
+            ae_res = create_aliexpress_ds_order(
+                product_id=ae_pid,
+                sku_id=ae_sid,
+                shipping={**shipping, "country_code": country_code},
+                quantity=qty,
+                logistic_line=supplier.get("logistic_line") or "CAINIAO_STANDARD",
+            )
+            if ae_res.get("success"):
+                ext_order_id = f"AE:{ae_res.get('ae_order_id', '')}"
+                status = "AE_ORDER_CREATED"
+                api_message = ae_res.get("message") or "AliExpress DS sifarişi yaradıldı."
+            else:
+                status = "AE_API_ERROR"
+                api_message = ae_res.get("error") or "AliExpress DS API sifariş xətası."
     elif channel == "cj_dropshipping" and (cj_pid or cj_vid):
         cj_res = create_cj_order(
             order_number=order_number,
@@ -227,7 +238,7 @@ def place_automated_order(
             vid=cj_vid,
             quantity=qty,
             logistic_name=supplier.get("logistic_line", ""),
-            pay_from_balance=pay_from_balance,
+            pay_from_balance=effective_pay_balance,
             remark=f"{'Sample' if order_type == 'sample' else 'Customer'} order via E-Commerce Agent ({binding_sku})",
         )
         if cj_res.get("success"):
@@ -253,7 +264,7 @@ def place_automated_order(
         )
         pack["cargo_dispatch"] = dispatch
         pack["copy_message"] = dispatch["copy_message"]
-        status = dispatch["status"]
+        status = dispatch["status"] if norm_payment_status == "PAID" else "AWAITING_PAYMENT_DRAFT"
         api_message = dispatch["message"]
 
     created_at = datetime.now(timezone.utc).isoformat()
@@ -265,8 +276,8 @@ def place_automated_order(
                 product_sku, cj_pid, cj_vid, quantity, customer_name, country_code,
                 shipping_address, city, province, zip_code, phone, email,
                 logistic_line, estimated_cost_usd, cj_order_id, tracking_number,
-                status, api_message, agent_pack_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                status, payment_status, api_message, agent_pack_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 order_number,
@@ -291,6 +302,7 @@ def place_automated_order(
                 ext_order_id,
                 "",
                 status,
+                norm_payment_status,
                 api_message,
                 json.dumps(pack, ensure_ascii=False),
                 created_at,
@@ -306,6 +318,7 @@ def place_automated_order(
         "platform": platform,
         "cj_order_id": ext_order_id,
         "status": status,
+        "payment_status": norm_payment_status,
         "api_message": api_message,
         "estimated_cost_usd": est_cost,
         "agent_pack": pack,

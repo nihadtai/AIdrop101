@@ -185,6 +185,23 @@ def write_report(source: str, report: Dict[str, Any]) -> Path:
 
 # ──────────────────────────── TEXT MATCHING ──────────────────────────────────
 
+# Product-title keywords of the dashboard categories (trend filters, store category guess).
+CATEGORY_KEYWORDS: Dict[str, List[str]] = {
+    "electronics": ["earbud", "headphone", "earphone", "charger", "camera", "speaker", "watch", "phone", "led", "usb",
+                    "bluetooth", "wireless", "smart", "gimbal", "projector", "cable", "power bank", "drone", "keyboard"],
+    "home": ["home", "decor", "lamp", "light", "clean", "storage", "organizer", "humidifier", "vacuum", "diffuser",
+             "candle", "shelf", "curtain", "blanket"],
+    "beauty": ["skin", "hair", "beauty", "face", "makeup", "serum", "massager", "nail", "lash", "cream", "brush"],
+    "fashion": ["shirt", "dress", "jacket", "shoe", "bag", "jewelry", "ring", "necklace", "sock", "hat", "wear"],
+    "kitchen": ["kitchen", "cook", "blender", "cup", "bottle", "knife", "fryer", "coffee", "mug", "pan", "chopper"],
+    "fitness": ["fitness", "gym", "workout", "yoga", "resistance", "massage", "dumbbell", "band", "jump rope"],
+    "kids": ["kid", "toy", "baby", "child", "puzzle", "plush"],
+    "pet": ["pet", "dog", "cat", "puppy", "leash", "collar", "litter"],
+    "automotive": ["car", "auto", "vehicle", "dash", "tire", "windshield"],
+    "outdoor": ["outdoor", "camp", "travel", "hiking", "tent", "flashlight", "portable"],
+}
+
+
 _STOPWORDS = {
     "the", "a", "an", "and", "or", "for", "with", "of", "to", "in", "on", "by", "new",
     "pack", "pcs", "piece", "pieces", "set", "kit", "size", "color", "colour", "black",
@@ -216,3 +233,13 @@ def contains_any(text: str, terms: List[str]) -> Optional[str]:
         if re.search(rf"(?<![a-z]){re.escape(term)}(?![a-z])", low):
             return t
     return None
+
+
+def category_votes(titles: List[str]) -> Dict[str, int]:
+    """How many of ``titles`` name a keyword of each category of ``CATEGORY_KEYWORDS``."""
+    votes: Dict[str, int] = {}
+    for title in titles:
+        for cat, words in CATEGORY_KEYWORDS.items():
+            if contains_any(title, words) or contains_any(title, [w + "s" for w in words]):
+                votes[cat] = votes.get(cat, 0) + 1
+    return votes

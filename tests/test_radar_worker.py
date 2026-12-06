@@ -38,7 +38,7 @@ def worker(tmp_path, monkeypatch):
     """Three categories, a fake scan and the calls it received."""
     monkeypatch.setattr(rc, "RADAR_DATA_DIR", tmp_path)
     monkeypatch.setattr(rc, "load_radar_config", lambda: {"shopify": {"categories": {"kitchen": [], "pet": [], "outdoor": []}}})
-    calls = {"scan": [], "alerts": [], "prune": 0, "report": _report()}
+    calls = {"scan": [], "alerts": [], "prune": 0, "report": _report(), "meta": [], "meta_result": {"ran": False, "reason": "fresh"}}
 
     def scan(category=None, top_n=20):
         calls["scan"].append(category)
@@ -55,6 +55,8 @@ def worker(tmp_path, monkeypatch):
     monkeypatch.setattr(ws, "enrich_category_if_due", lambda cat, now=None: None)
     monkeypatch.setattr(rh, "prune", prune)
     monkeypatch.setattr(nt, "send_telegram_notification", lambda text, chat_id=None: calls["alerts"].append(text) or "ok")
+    # never a real (paid) actor run from a test
+    monkeypatch.setattr(rw, "PAID_SOURCES", {"meta_ads": lambda cat: calls["meta"].append(cat) or calls["meta_result"]})
     return calls
 
 
@@ -107,7 +109,7 @@ def test_three_failed_amazon_scans_in_a_row_send_one_alert(worker):
     assert len(worker["alerts"]) == 1
     assert "amazon skanı ardıcıl 3 dəfə" in worker["alerts"][0] and "captcha" in worker["alerts"][0]
     health = json.loads(rw.health_path().read_text(encoding="utf-8"))
-    assert health["failures_in_row"] == {"shopify": 0, "amazon": 4}
+    assert health["failures_in_row"] == {"shopify": 0, "amazon": 4}  # meta_ads was not due: not counted
 
     worker["report"] = _report()  # works again: counter and alert reset
     rw.run_cycle()
@@ -124,3 +126,27 @@ def test_scan_summary_per_source():
         "shopify": {"stores_ok": 2, "stores_total": 3, "products": 40, "errors": {"a.com": "429"}},
         "amazon": {"pages_ok": 0, "pages_fetched": 2, "items": 0, "errors": {"k__b": "captcha"}},
     }
+
+
+def test_paid_sources_run_every_cycle_and_alert_after_three_failures(worker):
+    worker["meta_result"] = {"ran": False, "reason": "error", "error": "Apify 'meta_ads_discovery' limiti dolub"}
+    for _ in range(3):
+        cycle = rw.run_cycle()
+    assert worker["meta"] == ["kitchen", "pet", "outdoor"]
+    assert cycle["paid"]["meta_ads"]["reason"] == "error"
+    assert len(worker["alerts"]) == 1 and "meta_ads" in worker["alerts"][0] and "limiti dolub" in worker["alerts"][0]
+
+    worker["meta_result"] = {"ran": True, "products": 4}
+    rw.run_cycle()
+    health = json.loads(rw.health_path().read_text(encoding="utf-8"))
+    assert health["failures_in_row"]["meta_ads"] == 0
+
+
+def test_a_crashing_paid_source_does_not_stop_the_cycle(worker, monkeypatch):
+    def boom(cat):
+        raise RuntimeError("actor schema changed")
+
+    monkeypatch.setattr(rw, "PAID_SOURCES", {"meta_ads": boom})
+    cycle = rw.run_cycle()
+    assert cycle["clusters"]["clusters_total"] == 5 and not cycle["errors"]
+    assert cycle["paid"]["meta_ads"] == {"ran": False, "reason": "error", "error": "RuntimeError: actor schema changed"}

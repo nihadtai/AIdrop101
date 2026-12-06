@@ -6,8 +6,9 @@ Radar worker: one scan cycle at a time, from the webapp or as its own process
     python -m tools.radar_worker --loop [--interval 3600]
 
 A cycle scans the category that has waited longest (its Shopify stores and Amazon lists in
-parallel), rebuilds the product clusters, prunes the history once a day and runs the daily
-enrichment when ``scoring.scheduler`` allows it (off on the Apify FREE plan). The queue is kept
+parallel), runs the paid sources whose time has come (Meta Ad Library search: advertised
+products and new dropship stores), rebuilds the product clusters, prunes the history and checks
+the discovered stores once a day, and runs the daily enrichment when ``scoring.scheduler`` allows it. The queue is kept
 in ``data/radar/scheduler_state.json``, so a restart continues where it stopped.
 
 Only one process scans at a time: the webapp's hourly loop, this worker and a manual scan share
@@ -16,7 +17,8 @@ the worker runs as its own service and the webapp gets ``BACKGROUND_JOBS=worker`
 
 Health: ``data/radar/worker_health.json`` keeps the last cycle and the failed scans in a row per
 source. After ``ALERT_AFTER`` failed Amazon scans (captcha, empty lists) or Shopify scans in a
-row a Telegram message is sent (``TELEGRAM_BOT_TOKEN``), once until the source works again.
+row, or ``ALERT_AFTER`` failed paid-source runs, a Telegram message is sent
+(``TELEGRAM_BOT_TOKEN``), once until the source works again.
 """
 
 from __future__ import annotations
@@ -168,6 +170,44 @@ def _mark_scanned(category: str, at: str) -> Dict[str, Any]:
     return state
 
 
+def run_paid_sources_if_due(category: str) -> Dict[str, Any]:
+    """
+    The Apify sources of the category, each when its own ``ttl_hours`` has passed (the module
+    keeps its time). Returns ``{source: result}``; a failure is a result, never raised.
+    """
+    out: Dict[str, Any] = {}
+    for name, run in PAID_SOURCES.items():
+        try:
+            out[name] = run(category)
+        except Exception as err:
+            logger.warning(f"Paid source {name} failed ({category}): {err}")
+            out[name] = {"ran": False, "reason": "error", "error": f"{type(err).__name__}: {err}"}
+    return out
+
+
+def _meta_ads(category: str) -> Dict[str, Any]:
+    from tools import meta_ads_library
+
+    return meta_ads_library.discover(category)
+
+
+PAID_SOURCES = {"meta_ads": _meta_ads}
+
+
+def _refresh_stores_if_due(today: str) -> Optional[Dict[str, Any]]:
+    """Check the discovered dropship stores once per UTC day; ``None`` when already done."""
+    from tools import shopify_store_validator
+
+    state = _read_json(state_path())
+    if state.get("last_store_refresh") == today:
+        return None
+    result = shopify_store_validator.refresh()
+    state = _read_json(state_path())
+    state["last_store_refresh"] = today
+    _write_json(state_path(), state)
+    return result
+
+
 def _prune_if_due(today: str) -> Optional[int]:
     """Delete history older than ``PRUNE_DAYS`` once per UTC day; ``None`` when already done."""
     from tools import radar_history
@@ -189,6 +229,10 @@ def _source_failed(name: str, summary: Dict[str, Any]) -> Optional[bool]:
         if not summary.get("pages_fetched"):
             return None
         return not summary.get("pages_ok") or not summary.get("items")
+    if name in PAID_SOURCES:
+        if summary.get("ran"):
+            return False
+        return True if summary.get("reason") == "error" else None
     if not summary.get("stores_total"):
         return None
     return not summary.get("stores_ok")
@@ -218,11 +262,13 @@ def _record_health(cycle: Dict[str, Any]) -> Dict[str, Any]:
             continue
         in_row[name] = int(in_row.get(name, 0)) + 1
         if in_row[name] >= ALERT_AFTER and not alerted.get(name):
-            hint = (
-                "Amazon VPS IP-ni captcha ilə bloklaya bilər: RADAR_HTTP_PROXY ilə proxy və ya başqa region yoxlayın."
-                if name == "amazon" else "Shopify mağazaları cavab vermir: şəbəkəni və 429 limitlərini yoxlayın."
-            )
+            hint = {
+                "amazon": "Amazon VPS IP-ni captcha ilə bloklaya bilər: RADAR_HTTP_PROXY ilə proxy və ya başqa region yoxlayın.",
+                "shopify": "Shopify mağazaları cavab vermir: şəbəkəni və 429 limitlərini yoxlayın.",
+            }.get(name, "Apify actor-u işləmir: büdcəni (python -m tools.apify_adapter) və actor-un vəziyyətini yoxlayın.")
             errors = "; ".join(f"{k}: {v}" for k, v in list((summary.get("errors") or {}).items())[:3])
+            if summary.get("error"):
+                errors = str(summary["error"])[:200]
             alerted[name] = _send_alert(
                 f"⚠️ Radar: {name} skanı ardıcıl {in_row[name]} dəfə uğursuz oldu "
                 f"(son kateqoriya: {cycle.get('category')}). {hint}" + (f"\nXəta: {errors}" if errors else "")
@@ -264,6 +310,10 @@ def run_cycle(category: Optional[str] = None, *, top_n: int = 20) -> Dict[str, A
             logger.warning(f"Radar scan failed ({cat}): {err}")
             cycle["errors"]["scan"] = f"{type(err).__name__}: {err}"
 
+        paid = run_paid_sources_if_due(cat)
+        cycle["paid"] = paid
+        cycle.setdefault("sources", {}).update(paid)
+
         try:
             from tools.product_clusters import update_clusters
 
@@ -272,10 +322,15 @@ def run_cycle(category: Optional[str] = None, *, top_n: int = 20) -> Dict[str, A
             logger.warning(f"Cluster update failed: {err}")
             cycle["errors"]["clusters"] = f"{type(err).__name__}: {err}"
 
+        today = datetime.now(timezone.utc).date().isoformat()
         try:
-            cycle["pruned"] = _prune_if_due(datetime.now(timezone.utc).date().isoformat())
+            cycle["pruned"] = _prune_if_due(today)
         except Exception as err:
             cycle["errors"]["prune"] = f"{type(err).__name__}: {err}"
+        try:
+            cycle["stores_refreshed"] = _refresh_stores_if_due(today)
+        except Exception as err:
+            cycle["errors"]["stores"] = f"{type(err).__name__}: {err}"
 
         try:
             from tools.winning_score import enrich_category_if_due

@@ -348,6 +348,16 @@ def render_branded_creative_cards(
         brand=brand,
         store_config=store_config if store_config.get("mode") == "manual" else None,
     )
+    bp = brand.get("color_palette")
+    if isinstance(bp, dict) and (store_config.get("mode") != "manual"):
+        ds_colors = dict(ds.get("colors") or {})
+        if bp.get("primary"):
+            ds_colors["primary"] = bp["primary"]
+        if bp.get("accent"):
+            ds_colors["accent"] = bp["accent"]
+        if bp.get("background"):
+            ds_colors["background"] = bp["background"]
+        ds["colors"] = ds_colors
     img_src = _image_to_data_uri(
         str(local_product_img_path) if (local_product_img_path and local_product_img_path.exists()) else product.get("image_url"),
         product_name,

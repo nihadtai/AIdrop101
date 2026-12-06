@@ -2,7 +2,7 @@
 1688 cost source through image search (Apify actor ``crawleast/1688-image-search-scraper``)
 ==========================================================================================
 
-Used only when CJ has no supplier. The Amazon product photo is searched on 1688.
+The only cost source of the winning score. The Amazon (or Shopify) product photo is searched on 1688.
 
 Visual similarity does not prove it is the same product (the actor says so itself) and the
 titles are Chinese, so the result is always an *estimate*: the median price of the closest

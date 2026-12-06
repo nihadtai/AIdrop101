@@ -154,17 +154,21 @@ def test_unrecognised_trend_output_is_not_cached(radar_dir, monkeypatch):
 
 # ── margin ───────────────────────────────────────────────────────────────────
 
-def _margin(cost, shipping=2.0, source="shopify"):
-    return ws.margin_pillar(
-        {"price": 39.99, "source": source, "url": "r"}, {"pid": "P1", "cost": cost, "url": "c"}, shipping, CFG["margin"]
-    )
+def _supplier(cost=7.0, extras=2.0):
+    return {"source": "1688", "pid": "O1", "url": "https://1688/o1", "cost": cost, "extras_usd": extras,
+            "price_cny": cost * 7, "matches": 3}
+
+
+def _margin(cost, source="shopify"):
+    return ws.margin_pillar({"price": 39.99, "source": source, "url": "r"}, _supplier(cost), CFG["margin"])
 
 
 def test_good_margin():
     m = _margin(7.0)  # landed $9
     assert m.details["margin_multiple"] == 4.44
     assert m.score > 80 and not m.reject_reason and not m.partial
-    assert m.details["supplier_hint"] == {"cj_pid": "P1", "cost": 7.0, "freight": 2.0}
+    assert m.details["supplier_hint"] == {"offer_id": "O1", "url": "https://1688/o1", "cost": 7.0}
+    assert m.details["cost_source"] == "1688" and m.details["margin_verified"] is False
 
 
 def test_low_margin_is_rejected():
@@ -174,40 +178,17 @@ def test_low_margin_is_rejected():
 
 
 def test_expensive_amazon_item_is_rejected_even_without_a_supplier():
-    m = ws.margin_pillar({"price": 149.98, "source": "amazon_estimate", "amazon_price": 99.99}, None, None, CFG["margin"])
+    m = ws.margin_pillar({"price": 149.98, "source": "amazon_estimate", "amazon_price": 99.99}, None, CFG["margin"])
     assert "dropship aralığından" in m.reject_reason
 
 
-@pytest.mark.parametrize("query, name, same", [
-    ("vegetable chopper", "Manual Vegetable Chopper Slicer", True),
-    ("amazon echo time", "2-slice Toaster, Fast And Even Results Every Time", False),
-    ("instant camera holiday", "Retro Mini Camera With Screen 1080p", False),
-    ("ring outdoor cam", "HD Waterproof Bullet CCTV Camera Outdoor", False),
-])
-def test_cj_candidate_must_contain_every_query_word(query, name, same):
-    assert sd._same_product(query, name, 52) is same
-
-
 def test_unknown_cost_is_unavailable_not_rejected():
-    m = ws.margin_pillar({"price": 39.99, "source": "shopify"}, None, None, CFG["margin"])
+    m = ws.margin_pillar({"price": 39.99, "source": "shopify"}, None, CFG["margin"])
     assert not m.available and not m.reject_reason and m.details["margin_verified"] is False
 
 
-def test_estimated_shipping_and_retail_are_marked_partial():
-    assert _margin(7.0, shipping=None).details["shipping_estimated"] is True
+def test_estimated_retail_is_marked_partial():
     assert _margin(7.0, source="amazon_estimate").partial
-
-
-def test_cj_supplier_pick_skips_accessories_and_overpriced():
-    quote = {"candidates": [{"cost": 0.4}, {"cost": 55.0}, {"cost": 9.0}, {"cost": 7.0}]}
-    assert sd.pick_cj_supplier(quote, 39.99, 0.08)["cost"] == 7.0
-    assert sd.pick_cj_supplier(quote, None, 0.08) is None
-
-
-def test_cj_without_token_is_unknown_and_not_cached(radar_dir, monkeypatch):
-    monkeypatch.setattr(sd.cj_dropshipping_tool, "get_cj_access_token", lambda: None)
-    assert sd.get_cj_quote("vegetable chopper", CFG["margin"], fetch=True) is None
-    assert sd.get_cj_quote("vegetable chopper", CFG["margin"], fetch=False) is None
 
 
 def test_catalog_price_needs_two_stores_within_band(radar_dir):
@@ -229,14 +210,14 @@ def test_catalog_price_needs_two_stores_within_band(radar_dir):
 # ── saturation ───────────────────────────────────────────────────────────────
 
 def _saturation(**kw):
-    base = dict(store_count=0, amazon_reviews=100, cj_listed=None, age_days=5, trend_score=None,
+    base = dict(store_count=0, amazon_reviews=100, age_days=5, trend_score=None,
                 internal_users=0, known_saturated=False, cfg=CFG["saturation"])
     return ws.saturation_pillar(**{**base, **kw})
 
 
 def test_unsaturated_product():
     s = _saturation()
-    assert s.score == 0 and not s.reject_reason and s.partial
+    assert s.score == 0 and not s.reject_reason
 
 
 def test_twelve_stores_are_rejected():
@@ -244,8 +225,8 @@ def test_twelve_stores_are_rejected():
 
 
 def test_several_strong_signals_reject_by_score():
-    s = _saturation(store_count=7, amazon_reviews=40000, cj_listed=8000, internal_users=None)  # 86
-    assert s.score >= 85 and s.reject_reason
+    s = _saturation(store_count=7, amazon_reviews=40000, internal_users=None)  # 84
+    assert s.score >= 80 and s.reject_reason
 
 
 def test_old_product_with_weak_trend_gets_extra_points():
@@ -271,35 +252,46 @@ def test_cross_store_bonus_only_for_early_spread(stores, bonus):
 
 # ── end to end on a temporary history ────────────────────────────────────────
 
+def _stub_1688(monkeypatch, calls=None, geos=None):
+    monkeypatch.setattr(s1688, "_fx_cny_per_usd", lambda: 7.0)
+
+    def fake_run(actor, run_input, **kw):
+        if "trends" in actor:
+            if geos is not None:
+                geos.append(run_input["geo"])
+            if calls is not None:
+                calls["trends"].append(sorted(run_input["searchTerms"]))
+            series = [{"time": str(i), "value": [10 + i]} for i in range(60)]
+            return [{"searchTerm": t, "interestOverTime_timelineData": series} for t in run_input["searchTerms"]]
+        if calls is not None:
+            calls["1688"].append(run_input["imageUrls"])
+        return [_block([14, 21, 28])]
+
+    monkeypatch.setattr(sd.apify_adapter, "run_actor", fake_run)
+
+
 def test_evaluate_clusters(radar_dir, monkeypatch):
     now = datetime.now(timezone.utc)
-    rows = [_amazon(0, 25, reviews=100, price=26.0), _amazon(0, 8, reviews=160, price=26.0)]
+    rows = [_amazon(0, 25, reviews=100, price=26.0, image="https://img/c.jpg"),
+            _amazon(0, 8, reviews=160, price=26.0, image="https://img/c.jpg")]
     rows[0]["observed_at"] = (now - timedelta(days=7)).isoformat()
     rows[1]["observed_at"] = now.isoformat()
     rh.add_observations(rows)
     pc.update_clusters()
     with rh.connect() as conn:
         cid = conn.execute("SELECT cluster_id FROM clusters").fetchone()[0]
+    _stub_1688(monkeypatch)
 
-    monkeypatch.setattr(sd.cj_dropshipping_tool, "get_cj_access_token", lambda: "tok")
-    monkeypatch.setattr(sd.cj_dropshipping_tool, "search_cj_products_live", lambda q: [
-        {"id": "P1", "name": "Manual Vegetable Chopper Slicer", "product_cost_usd": 7.0,
-         "listed_count": 150, "order_link": "https://cj/p1"},
-        {"id": "P2", "name": "Phone Screen Wiper", "product_cost_usd": 1.0, "listed_count": 9, "order_link": ""},
-    ])
-    monkeypatch.setattr(sd.cj_dropshipping_tool, "get_cj_product_detail", lambda pid: {"variants": [{"vid": "V1"}]})
-    monkeypatch.setattr(sd.cj_dropshipping_tool, "calculate_cj_freight", lambda vid, cc: {"shipping_usd": 3.0})
+    offline = ws.evaluate_clusters([cid])[cid]
+    assert offline["pillars"]["velocity"].available and not offline["pillars"]["margin"].available
+    assert not offline["pillars"]["trend"].available and offline["pillars"]["ads"].available is False
+    assert offline["unfetched"] == ["1688", "trend"] or offline["unfetched"] == ["1688"]
 
-    offline = ws.evaluate_clusters([cid])[cid]["pillars"]
-    assert offline["velocity"].available and not offline["margin"].available and not offline["trend"].available
-    assert offline["ads"].available is False
-
-    online = ws.evaluate_clusters([cid], fetch_cj=True, fetch_freight=True)[cid]["pillars"]
+    online = ws.evaluate_clusters([cid], fetch_1688=True)[cid]["pillars"]
     margin = online["margin"]
     assert margin.details["retail_source"] == "amazon_estimate"
     assert margin.details["retail_price_usd"] == 39.0
-    assert margin.details["landed_cost_usd"] == 10.0
-    assert online["saturation"].details["components"]["cj_listed"] == 0
+    assert margin.details["cost_source"] == "1688" and margin.details["landed_cost_usd"] == 11.43
 
     cached = ws.evaluate_clusters([cid])[cid]["pillars"]["margin"]
     assert cached.score == margin.score
@@ -312,87 +304,47 @@ def test_margin_comes_first_and_trends_only_where_there_is_one(radar_dir, monkey
         "origin": "s.com", "best_rank": 3, "available": 1, "title": "Electric Lint Remover", "url": lint_url,
         "price": 45.0, "image": "https://cdn.shopify.com/lint.jpg",
     } for d in (7, 0)]
-    peeler = {"asin": "B0PEELER01", "title": "Silicone Garlic Peeler", "price": 12.0}
-    rh.add_observations([_amazon(7, 25, price=26.0), _amazon(0, 8, price=26.0),
+    peeler = {"asin": "B0PEELER01", "title": "Silicone Garlic Peeler", "price": None}
+    rh.add_observations([_amazon(7, 25, price=26.0, image="https://img/chopper.jpg"),
+                         _amazon(0, 8, price=26.0, image="https://img/chopper.jpg"),
                          _amazon(7, 30, **peeler), _amazon(0, 9, **peeler), *shopify])
     pc.update_clusters()
     with rh.connect() as conn:
         ids = {r["title"]: r["cluster_id"] for r in conn.execute("SELECT cluster_id, title FROM clusters")}
     chopper, garlic, lint = (ids[t] for t in ("Manual Vegetable Chopper", "Silicone Garlic Peeler", "Electric Lint Remover"))
-
-    monkeypatch.setattr(sd.cj_dropshipping_tool, "get_cj_access_token", lambda: "tok")
-    monkeypatch.setattr(sd.cj_dropshipping_tool, "search_cj_products_live", lambda q: [
-        {"id": "P1", "name": "Manual Vegetable Chopper Slicer", "product_cost_usd": 7.0, "listed_count": 150,
-         "order_link": "https://cj/p1"}] if "chopper" in q else [])
-    monkeypatch.setattr(sd.cj_dropshipping_tool, "get_cj_product_detail", lambda pid: {"variants": [{"vid": "V1"}]})
-    monkeypatch.setattr(sd.cj_dropshipping_tool, "calculate_cj_freight", lambda vid, cc: {"shipping_usd": 3.0})
-    monkeypatch.setattr(s1688, "_fx_cny_per_usd", lambda: 7.0)
     calls = {"trends": [], "1688": []}
+    _stub_1688(monkeypatch, calls)
 
-    def fake_run(actor, run_input, **kw):
-        if "trends" in actor:
-            calls["trends"].append(sorted(run_input["searchTerms"]))
-            series = [{"time": str(i), "value": [10 + i]} for i in range(60)]
-            return [{"searchTerm": t, "interestOverTime_timelineData": series} for t in run_input["searchTerms"]]
-        calls["1688"].append(run_input["imageUrls"])
-        return [_block([14, 21, 28])]
-
-    monkeypatch.setattr(sd.apify_adapter, "run_actor", fake_run)
     offline = ws.evaluate_clusters([chopper, garlic, lint], now=NOW)
-    assert offline[chopper]["unfetched"] == ["cj"] and offline[lint]["unfetched"] == ["cj", "1688"]
-    assert offline[garlic]["unfetched"] == ["cj"]  # no photo: CJ is its only chance
+    assert offline[chopper]["unfetched"][0] == "1688" and offline[lint]["unfetched"][0] == "1688"
+    assert "1688" not in offline[garlic]["unfetched"]  # no retail price: nothing to look up
 
-    out = ws.evaluate_clusters([chopper, garlic, lint], fetch_trends=True, fetch_cj=True, fetch_freight=True,
-                               fetch_1688=True, now=NOW)
+    out = ws.evaluate_clusters([chopper, garlic, lint], fetch_trends=True, fetch_1688=True, now=NOW)
     queries = {cid: out[cid]["query"] for cid in out}
-    assert calls["1688"] == [["https://cdn.shopify.com/lint.jpg"]]  # the Shopify photo, as there is no Amazon one
+    assert sorted(calls["1688"]) == [["https://cdn.shopify.com/lint.jpg"], ["https://img/chopper.jpg"]]
     assert calls["trends"] == [sorted([queries[chopper], queries[lint]])]  # none for the peeler without a margin
     assert out[lint]["pillars"]["margin"].details["cost_source"] == "1688"
-    assert out[garlic]["pillars"]["margin"].details["missing"] == "supplier"
+    assert out[chopper]["pillars"]["margin"].details["cost_source"] == "1688"
+    assert out[garlic]["pillars"]["margin"].details["missing"] == "retail"
     assert all(out[cid]["unfetched"] == [] for cid in out)
 
 
-def test_market_country_picks_trend_geo_cj_line_and_1688_corridor(radar_dir, monkeypatch):
-    rh.add_observations([_amazon(7, 25, price=26.0), _amazon(0, 8, price=26.0), *[{
-        "source": "shopify", "item_key": "https://s.com/products/lint", "observed_at": (NOW - timedelta(days=d)).isoformat(),
-        "origin": "s.com", "best_rank": 3, "available": 1, "title": "Electric Lint Remover",
-        "url": "https://s.com/products/lint", "price": 45.0, "image": "https://cdn.shopify.com/lint.jpg",
-    } for d in (7, 0)]])
+def test_market_country_picks_trend_geo_and_1688_corridor(radar_dir, monkeypatch):
+    rh.add_observations([_amazon(7, 25, price=26.0, image="https://img/c.jpg"),
+                         _amazon(0, 8, price=26.0, image="https://img/c.jpg")])
     pc.update_clusters()
     with rh.connect() as conn:
-        ids = {r["title"]: r["cluster_id"] for r in conn.execute("SELECT cluster_id, title FROM clusters")}
-    chopper, lint = ids["Manual Vegetable Chopper"], ids["Electric Lint Remover"]
-
-    monkeypatch.setattr(sd.cj_dropshipping_tool, "get_cj_access_token", lambda: "tok")
-    monkeypatch.setattr(sd.cj_dropshipping_tool, "search_cj_products_live", lambda q: [
-        {"id": "P1", "name": "Manual Vegetable Chopper Slicer", "product_cost_usd": 7.0, "listed_count": 150,
-         "order_link": "https://cj/p1"}] if "chopper" in q else [])
-    monkeypatch.setattr(sd.cj_dropshipping_tool, "get_cj_product_detail", lambda pid: {"variants": [{"vid": "V1"}]})
-    lines, geos, corridors = [], [], []
-    monkeypatch.setattr(sd.cj_dropshipping_tool, "calculate_cj_freight",
-                        lambda vid, cc: lines.append(cc) or {"shipping_usd": 4.5})
-    monkeypatch.setattr(s1688, "_fx_cny_per_usd", lambda: 7.0)
+        chopper = conn.execute("SELECT cluster_id FROM clusters").fetchone()[0]
+    geos, corridors = [], []
+    _stub_1688(monkeypatch, geos=geos)
     estimate = s1688.estimate_supplier
     monkeypatch.setattr(s1688, "estimate_supplier", lambda q, r, c, country="US": corridors.append(country) or estimate(q, r, c, country))
 
-    def fake_run(actor, run_input, **kw):
-        if "trends" in actor:
-            geos.append(run_input["geo"])
-            series = [{"time": str(i), "value": [10 + i]} for i in range(60)]
-            return [{"searchTerm": t, "interestOverTime_timelineData": series} for t in run_input["searchTerms"]]
-        return [_block([14, 21, 28])]
+    out = ws.evaluate_clusters([chopper], fetch_trends=True, fetch_1688=True, now=NOW, country="UK")
+    assert geos == ["GB"] and corridors == ["GB"]  # UI code UK = ISO GB
+    assert out[chopper]["market"] == "GB" and out[chopper]["pillars"]["trend"].available
 
-    monkeypatch.setattr(sd.apify_adapter, "run_actor", fake_run)
-    out = ws.evaluate_clusters([chopper, lint], fetch_trends=True, fetch_cj=True, fetch_freight=True,
-                               fetch_1688=True, now=NOW, country="UK")
-    assert lines == ["GB"] and geos == ["GB"] and corridors == ["GB"]  # UI code UK = ISO GB
-    assert {r["market"] for r in out.values()} == {"GB"}
-    assert out[chopper]["pillars"]["margin"].details["landed_cost_usd"] == 11.5  # $7 + CJ to GB $4.50
-    assert out[chopper]["pillars"]["trend"].available
-
-    # caches are per market: the US has neither the GB shipping line nor the GB trend
-    assert sd.get_cj_freight("P1", CFG["margin"], fetch=False, country="UK") == 4.5
-    assert sd.get_cj_freight("P1", CFG["margin"], fetch=False) is None
+    # caches are per market: the US has no GB trend
     query = out[chopper]["query"]
     assert sd.missing_trends([query], {**CFG["trend"], "geo": "GB"}) == []
     assert sd.missing_trends([query], {**CFG["trend"], "geo": "US"}) == [query]
@@ -417,26 +369,6 @@ def test_catalog_price_without_an_amazon_price_needs_three_agreeing_stores(radar
     rh.upsert_catalog([{"store": "d.com", "product_id": "4", "title": "Vegetable Chopper", "price": 120.0,
                         "seen_at": NOW.isoformat()}])
     assert sd.CatalogPrices().retail_price("vegetable chopper", None, [0.6, 2.5], 3, max_spread=2.5) is None
-
-
-def test_relaxed_cj_candidates_only_when_allowed_and_never_verified():
-    quote = {"candidates": [{"cost": 9.0, "match": "relaxed"}, {"cost": 12.0}]}  # untagged = strict (old cache)
-    assert sd.pick_cj_supplier(quote, 39.99, 0.08)["cost"] == 12.0
-    assert sd.pick_cj_supplier(quote, 39.99, 0.08, allow_relaxed=True)["cost"] == 12.0  # strict first
-    only_relaxed = {"candidates": [{"cost": 9.0, "match": "relaxed", "name": "Pepper Grinder Set"}]}
-    assert sd.pick_cj_supplier(only_relaxed, 39.99, 0.08) is None
-    supplier = sd.pick_cj_supplier(only_relaxed, 39.99, 0.08, allow_relaxed=True)
-    m = ws.margin_pillar({"price": 39.99, "source": "shopify", "url": "r"}, supplier, 2.0, CFG["margin"])
-    assert m.available and m.details["margin_verified"] is False and m.details["cj_match"] == "relaxed"
-    assert "yumşaq" in m.evidence[1]["value"]
-    assert sd.strict_candidates(quote) == [{"cost": 12.0}]
-
-
-def test_match_kind():
-    cfg = CFG["margin"]
-    assert sd.match_kind("vegetable chopper", "Manual Vegetable Chopper Slicer", cfg) == "strict"
-    assert sd.match_kind("amazon echo time", "2-slice Toaster, Fast And Even Results Every Time", cfg) is None
-    assert sd.match_kind("salt pepper grinder", "Phone Screen Wiper", cfg) is None
 
 
 # ── backup trends actor ──────────────────────────────────────────────────────
@@ -483,7 +415,7 @@ def test_1688_search_is_cached_and_estimates_landed_cost(radar_dir, monkeypatch)
     # ¥21 / 7 = $3.00; + ¥6 China freight $0.86 + agent 5% + $0.80 = $0.95 + YunExpress US 3.40 + 0.35kg * 9.20 = $6.62
     assert supplier["cost"] == 3.0 and supplier["extras_usd"] == 8.43
     assert supplier["country"] == "US" and supplier["shipping_usd"] == 6.62
-    m = ws.margin_pillar({"price": 39.0, "source": "amazon_estimate"}, supplier, None, CFG["margin"])
+    m = ws.margin_pillar({"price": 39.0, "source": "amazon_estimate"}, supplier, CFG["margin"])
     assert m.available and m.partial and m.details["margin_verified"] is False
     assert m.details["landed_cost_usd"] == 11.43
     assert m.details["margin_multiple"] == 3.41 and m.details["supplier_hint"]["offer_id"]
@@ -558,8 +490,7 @@ def test_licensed_terms_trademarks_and_brand_stores_are_gated():
     assert ws.gate_reasons("Disney Princess Belle Dress", p, [], blocked_terms=["disney"]) == [
         "satışa uyğun olmayan məhsuldur (disney)"
     ]
-    assert ws.gate_reasons("bella Fits-Anywhere™ Toaster", p, [], trademark=True) == ["brendli məhsuldur (®/™ işarəsi)"]
-    assert ws.gate_reasons("bella Fits-Anywhere™ Toaster", p, []) == []
+    assert ws.gate_reasons("bella Fits-Anywhere™ Toaster", p, []) == ["brendli məhsuldur (®/™ işarəsi)"]
     assert ws.gate_reasons("Pour Over | Sage | 20oz", p, [], brand_store_only=True) == ["yalnız brend mağazasında satılır"]
     # whole words only, and a typographic apostrophe matches a plain one
     assert ws.gate_reasons("Fully Inflatable Pool", p, ["nfl"]) == []
@@ -597,6 +528,9 @@ def test_clusters_seen_only_in_brand_stores_are_gated(radar_dir, monkeypatch):
         _amazon(7, 25, price=26.0), _amazon(0, 8, price=26.0),
         shop("brand.com", "Linen Shower Curtain", 7), shop("brand.com", "Linen Shower Curtain", 0),
         shop("drop-shop.com", "Electric Lint Remover", 7), shop("drop-shop.com", "Electric Lint Remover", 0),
+        shop("brand2.com", "Bamboo Bath Mat", 7), shop("brand2.com", "Bamboo Bath Mat", 0),
+        {"source": "meta_ad", "item_key": "https://ads-shop.com/products/bath-mat", "observed_at": NOW.isoformat(),
+         "origin": "ads-shop.com", "title": "Bamboo Bath Mat", "price": 35.0, "views": 4},
     ])
     pc.update_clusters()
     with rh.connect() as conn:
@@ -606,6 +540,7 @@ def test_clusters_seen_only_in_brand_stores_are_gated(radar_dir, monkeypatch):
     assert gate in out[ids["Linen Shower Curtain"]]["reject_reasons"]
     assert gate not in out[ids["Electric Lint Remover"]]["reject_reasons"]
     assert gate not in out[ids["Manual Vegetable Chopper"]]["reject_reasons"]
+    assert gate not in out[ids["Bamboo Bath Mat"]]["reject_reasons"]  # also advertised on Facebook/Instagram
 
 
 class _Response:
@@ -652,11 +587,11 @@ def test_quality_reasons():
     no_retail = _cand("2", "baking mat", margin=False)
     no_retail["pillars"]["margin"].details["missing"] = "retail"
     assert ws.quality_reasons(no_retail, CFG) == ["satış qiyməti tapılmadı"]
-    assert ws.quality_reasons(_cand("3", "baking mat", margin=False), CFG) == ["tədarükçü tapılmadı (CJ, 1688)"]
+    assert ws.quality_reasons(_cand("3", "baking mat", margin=False), CFG) == ["tədarükçü tapılmadı (1688)"]
     not_checked = _cand("4", "baking mat", margin=False, unfetched=["1688"])
-    assert ws.quality_reasons(not_checked, CFG) == ["tədarükçü yoxlanılmayıb (CJ/1688 datası yoxdur)"]
+    assert ws.quality_reasons(not_checked, CFG) == ["tədarükçü yoxlanılmayıb (1688 datası yoxdur)"]
     weak = _cand("5", "baking mat", final=25.0, confidence=0.55)
-    assert ws.quality_reasons(weak, CFG) == ["bal aşağıdır (25 < 30)", "data əhatəsi azdır (55% < 65%)"]
+    assert ws.quality_reasons(weak, CFG) == ["bal aşağıdır (25 < 30)"]
 
 
 def test_select_candidates_is_diverse_and_skips_rejected(monkeypatch):
@@ -680,7 +615,7 @@ def test_select_candidates_is_diverse_and_skips_rejected(monkeypatch):
 @pytest.fixture
 def twelve_unchecked(monkeypatch):
     """12 candidates with nothing cached; ``passing`` decides which have a margin once fetched."""
-    ranked = [_cand(f"c{i}", f"kitchen tool{i}", margin=False, unfetched=["cj"]) for i in range(12)]
+    ranked = [_cand(f"c{i}", f"kitchen tool{i}", margin=False, unfetched=["1688"]) for i in range(12)]
     state = {"calls": [], "passing": set()}
 
     def fake_score(ids, *, enrich=False, now=None, country="US"):
@@ -711,7 +646,7 @@ def test_lazy_batches_stop_at_the_fetch_limit(twelve_unchecked):
 
 def test_cached_candidates_do_not_use_the_fetch_limit(monkeypatch):
     ranked = [_cand(f"c{i}", f"kitchen tool{i}", margin=False) for i in range(10)]  # known: no supplier
-    ranked.append(_cand("c10", "kitchen tool10", margin=False, unfetched=["cj"]))
+    ranked.append(_cand("c10", "kitchen tool10", margin=False, unfetched=["1688"]))
     calls = []
     monkeypatch.setattr(ws, "rank_candidates", lambda *a, **k: ranked)
     monkeypatch.setattr(ws, "score_clusters", lambda ids, **k: calls.append(ids) or {"c10": _cand("c10", "kitchen tool10")})
@@ -730,12 +665,12 @@ def test_pool_ids_go_before_the_ranked_radar(monkeypatch):
 
 
 def test_cache_only_selection_makes_no_lookup(monkeypatch):
-    ranked = [_cand("a", "garlic press", margin=False, unfetched=["cj"]), _cand("b", "herb scissors")]
+    ranked = [_cand("a", "garlic press", margin=False, unfetched=["1688"]), _cand("b", "herb scissors")]
     monkeypatch.setattr(ws, "rank_candidates", lambda *a, **k: ranked)
     monkeypatch.setattr(ws, "score_clusters", lambda *a, **k: pytest.fail("no lookup without enrich"))
     sel = ws.select_candidates("kitchen", enrich=False)
     assert [r["cluster_id"] for r in sel.picked] == ["b"] and sel.fetched == 0 and sel.unchecked == 0
-    assert sel.dropped[0]["reasons"] == ["tədarükçü yoxlanılmayıb (CJ/1688 datası yoxdur)"]
+    assert sel.dropped[0]["reasons"] == ["tədarükçü yoxlanılmayıb (1688 datası yoxdur)"]
 
 
 def test_cli_reports_empty_radar(radar_dir, capsys):
@@ -764,3 +699,8 @@ def test_enrichment_runs_once_per_day_per_category(radar_dir, monkeypatch):
     assert ws.enrich_category_if_due("general", NOW) is None  # not one of the 10 categories
     assert ws.enrich_category_if_due("kitchen", NOW + timedelta(days=1)) == 1
     assert calls == [("kitchen", 10), ("kitchen", 10)]
+
+
+def test_sourcing_query_survives_fullwidth_punctuation():
+    title = "Bearwind Electric Hand Warmers Rechargeable 2 Pack，Floral Art Design Magnetic Hand Warmers，Safe＆Fast Heating"
+    assert sd.sourcing_query(title) == "hand warmers rechargeable"

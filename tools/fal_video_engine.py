@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import imageio_ffmpeg
 import requests
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
 
 from config.settings import get_settings
 
@@ -120,6 +120,7 @@ QUALITY_TIERS: Dict[str, Dict[str, Any]] = {
         "lipsync_fallback_model": "bytedance/omnihuman/v2",
         "lipsync_resolution": "720p",
         "lipsync_target_sec": 3.5,
+        "cta_lipsync_target_sec": 3.0,
         "broll_model": "fal-ai/bytedance/seedance/v1/lite/image-to-video",
         "broll_fallback_model": "fal-ai/minimax/hailuo-02/standard/image-to-video",
         "broll_resolution": "480p",
@@ -136,6 +137,7 @@ QUALITY_TIERS: Dict[str, Dict[str, Any]] = {
         "lipsync_fallback_model": "fal-ai/kling-video/ai-avatar/v2/standard",
         "lipsync_resolution": "720p",
         "lipsync_target_sec": 4.1,
+        "cta_lipsync_target_sec": 4.15,
         "broll_model": "fal-ai/bytedance/seedance/v1.5/pro/image-to-video",
         "broll_fallback_model": "fal-ai/kling-video/v1.6/standard/image-to-video",
         "broll_resolution": "720p",
@@ -152,6 +154,7 @@ QUALITY_TIERS: Dict[str, Dict[str, Any]] = {
         "lipsync_fallback_model": "fal-ai/kling-video/ai-avatar/v2/pro",
         "lipsync_resolution": "720p",
         "lipsync_target_sec": 4.2,
+        "cta_lipsync_target_sec": 4.15,
         "broll_model": "bytedance/seedance-2.0/fast/image-to-video",
         "broll_fallback_model": "bytedance/seedance-2.0/image-to-video",
         "broll_secondary_fallback_model": "fal-ai/bytedance/seedance/v1.5/pro/image-to-video",
@@ -205,10 +208,12 @@ def estimate_creative_cost(
 ) -> Dict[str, Any]:
     """
     Compute transparent, official per-second unit-cost breakdown before running paid AI generation:
+      - Shared Product-in-Hand Anchor Keyframe (nano-banana/edit): 1 x $0.039
+      - Shared 3 Cohesive UGC Scene Keyframes (when AI B-Roll active): 3 x $0.039
       - Lip-Sync Hook: variant_count x hook_target_sec x Fal $/sec
+      - Shared Live CTA Creator Outro Lip-Sync: 1 x cta_target_sec x Fal $/sec
       - Shared 3-Clip AI B-Roll: 3 x clip_dur_sec x Fal $/sec (for locked resolution & 9:16 framing)
-      - AI Scene Variation (if image_count < 3 and AI B-Roll is active): (3 - image_count) x $0.039
-      - ElevenLabs /with-timestamps + $0 Playwright CTA End-Card & 2 Static PNG Ads
+      - ElevenLabs /with-timestamps + $0 Playwright 2 Static PNG Ads
     """
     tier_id = normalize_quality_tier(quality_tier)
     cfg = QUALITY_TIERS[tier_id]
@@ -217,16 +222,19 @@ def estimate_creative_cost(
 
     lipsync_rate = get_fal_rate_per_sec(cfg["lipsync_model"], cfg.get("lipsync_resolution"))
     hook_sec = float(cfg["lipsync_target_sec"])
-    lipsync_cost = round(n_vars * hook_sec * lipsync_rate, 3)
+    cta_sec = float(cfg.get("cta_lipsync_target_sec") or hook_sec)
+    hook_lipsync_cost = round(n_vars * hook_sec * lipsync_rate, 3)
+    cta_lipsync_cost = round(cta_sec * lipsync_rate, 3)
+    lipsync_cost = round(hook_lipsync_cost + cta_lipsync_cost, 3)
 
     broll_rate = get_fal_rate_per_sec(cfg["broll_model"], cfg.get("broll_resolution"))
     broll_clips = int(cfg["broll_clip_count"])
     broll_dur = int(cfg["broll_clip_dur_sec"])
     broll_cost = round(broll_clips * broll_dur * broll_rate, 3) if need_ai_broll else 0.0
 
-    known_imgs = max(int(image_count if image_count is not None else 3), 0)
-    missing_scenes = max(0, broll_clips - known_imgs) if need_ai_broll else 0
-    scene_gen_cost = round(missing_scenes * SCENE_GEN_COST_PER_IMAGE_USD, 3)
+    # Always 1 shared Product-in-Hand Anchor (+ 3 cohesive UGC B-Roll scenes when AI B-Roll active)
+    ugc_keyframe_count = (1 + broll_clips) if need_ai_broll else (1 if broll_mode != "studio_only" else 0)
+    scene_gen_cost = round(ugc_keyframe_count * SCENE_GEN_COST_PER_IMAGE_USD, 3)
 
     voice_cost = round(cfg["elevenlabs_base_usd"] + n_vars * cfg["elevenlabs_per_hook_usd"], 3)
     cards_cost = 0.0
@@ -247,7 +255,8 @@ def estimate_creative_cost(
         "variant_count": n_vars,
         "broll_clip_count": broll_clips if need_ai_broll else 0,
         "broll_resolution": cfg["broll_resolution"],
-        "scene_gen_count": missing_scenes,
+        "scene_gen_count": ugc_keyframe_count,
+        "image_count_provided": max(int(image_count if image_count is not None else 3), 0),
         "estimated_fal_usd": fal_total,
         "estimated_cost_usd": total,
         "retry_buffer_usd": retry_buffer_usd,
@@ -256,23 +265,24 @@ def estimate_creative_cost(
         "rate_estimated": rate_estimated,
         "breakdown": {
             "elevenlabs_voice_timestamps_usd": round(voice_cost, 2),
-            "fal_lipsync_hooks_usd": round(lipsync_cost, 2),
+            "fal_lipsync_hooks_usd": round(hook_lipsync_cost, 2),
+            "fal_cta_outro_usd": round(cta_lipsync_cost, 2),
             "fal_shared_ai_broll_usd": round(broll_cost, 2),
             "fal_scene_gen_usd": round(scene_gen_cost, 2),
             "playwright_cta_and_static_ads_usd": cards_cost,
         },
         "rate_details": {
             "lipsync_rate_per_sec": lipsync_rate,
-            "lipsync_est_sec": round(n_vars * hook_sec, 1),
+            "lipsync_est_sec": round(n_vars * hook_sec + cta_sec, 1),
             "broll_rate_per_sec": broll_rate if need_ai_broll else 0.0,
             "broll_est_sec": (broll_clips * broll_dur) if need_ai_broll else 0,
-            "scene_gen_rate_per_img": SCENE_GEN_COST_PER_IMAGE_USD if missing_scenes else 0.0,
+            "scene_gen_rate_per_img": SCENE_GEN_COST_PER_IMAGE_USD if ugc_keyframe_count else 0.0,
         },
         "models": {
             "elevenlabs": cfg["elevenlabs_model"],
             "lipsync": cfg["lipsync_model"],
             "broll": cfg["broll_model"] if need_ai_broll else ("supplier_video" if has_supplier_video else "studio_motion"),
-            "scene_gen": "fal-ai/nano-banana/edit" if missing_scenes > 0 else "none",
+            "scene_gen": "fal-ai/nano-banana/edit" if ugc_keyframe_count > 0 else "none",
         },
     }
 
@@ -465,13 +475,29 @@ def check_creative_preflight(
     }
 
 
+def _resolve_local_media_path(file_path: str) -> Optional[Path]:
+    """Resolve absolute, cwd-relative, or web-relative (`/static/...`, `/ad_video/...`) paths to disk."""
+    src = str(file_path or "").strip()
+    if not src:
+        return None
+    p = Path(src)
+    if p.exists() and p.is_file():
+        return p
+    if src.startswith("/"):
+        project_root = Path(__file__).resolve().parent.parent
+        rel = project_root / src.lstrip("/")
+        if rel.exists() and rel.is_file():
+            return rel
+    return None
+
+
 def _file_to_data_uri_or_fal_url(file_path: str, headers: Optional[Dict[str, str]] = None) -> str:
     """
     Uploads local media to Fal.ai temporary storage if possible, falling back to a compact
     data URI (works natively on Fal Queue APIs for <3MB hook clips/images).
     """
-    p = Path(file_path)
-    if not p.exists():
+    p = _resolve_local_media_path(file_path)
+    if not p:
         raise FileNotFoundError(f"Media faylı tapılmadı: {file_path}")
     mime_type, _ = mimetypes.guess_type(str(p))
     if not mime_type:
@@ -665,10 +691,12 @@ def _download_mp4_binary(video_url: str, dest_path: Path) -> Path:
 
 
 def _resolve_avatar_url(avatar_image_url: str, auth_headers: Dict[str, str]) -> str:
-    if avatar_image_url and avatar_image_url.startswith("http"):
-        return avatar_image_url
-    if avatar_image_url and Path(avatar_image_url).exists():
-        return _file_to_data_uri_or_fal_url(avatar_image_url, headers=auth_headers)
+    src = str(avatar_image_url or "").strip()
+    if src.startswith("http"):
+        return src
+    local_p = _resolve_local_media_path(src)
+    if local_p:
+        return _file_to_data_uri_or_fal_url(str(local_p), headers=auth_headers)
     raise ValueError("Etibarlı UGC Avatar şəkli tapılmadı.")
 
 
@@ -758,12 +786,36 @@ def prepare_vertical_9x16_studio_frame(
     return dest_path
 
 
+def prepare_fullbleed_vertical_9x16_image(
+    image_source: str,
+    dest_path: Path,
+    width: int = 720,
+    height: int = 1280,
+) -> Path:
+    """Save an already-composed 9:16 UGC scene photo edge-to-edge (zero blurred dark borders)."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    im = _load_image_from_source(image_source)
+    fitted = ImageOps.fit(im, (width, height), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+    fitted.save(dest_path, format="JPEG", quality=92)
+    return dest_path
+
+
+def _is_portrait_9x16_source(image_source: str) -> bool:
+    try:
+        im = _load_image_from_source(image_source)
+        w, h = im.size
+        return w > 0 and h > 0 and (0.48 <= (w / h) <= 0.65)
+    except Exception:
+        return False
+
+
 def _build_broll_payload(
     model_id: str,
     resolution: str,
     duration_sec: int,
     img_ref: str,
     prompt: str,
+    generate_audio: bool = True,
 ) -> Dict[str, Any]:
     """Build exact model-compliant payload enforcing 9:16 and locked resolution so billing never spikes."""
     mid = (model_id or "").lower()
@@ -777,9 +829,9 @@ def _build_broll_payload(
             "resolution": res_clean,
             "duration": dur_str,
         }
-        # Seedance v1.5 / 2.0 / 2.5 support native audio; disable it because we use clean ElevenLabs voiceover
+        # Seedance v1.5 / 2.0 / 2.5 support natural ambient/foley sound (mixed at -22 dB under voiceover)
         if any(ver in mid for ver in ("1.5", "2.0", "2.5")):
-            payload["generate_audio"] = False
+            payload["generate_audio"] = bool(generate_audio)
         return payload
     if "hailuo" in mid:
         res_clean = "512P" if ("480" in resolution or "512" in resolution) else "768P"
@@ -806,6 +858,211 @@ def _build_broll_payload(
     }
 
 
+def _submit_image_edit_pair(
+    prompt: str,
+    ref_image_urls: List[str],
+    dest_path: Path,
+    frame_size: Tuple[int, int] = (720, 1280),
+) -> Tuple[Optional[str], str]:
+    """Run multi-reference image edit (nano-banana/edit with flux-kontext fallback) and save full-bleed 9:16."""
+    refs = [u for u in ref_image_urls if u]
+    if not refs:
+        return None, ""
+    edit_models = [
+        ("fal-ai/nano-banana/edit", {"prompt": prompt, "image_urls": refs, "aspect_ratio": "9:16", "num_images": 1}),
+        ("fal-ai/flux-kontext/dev", {"prompt": prompt, "image_url": refs[0], "aspect_ratio": "9:16", "num_images": 1}),
+    ]
+    img_url: Optional[str] = None
+    used_m = ""
+    for em_id, em_payload in edit_models:
+        try:
+            res = submit_fal_queue(em_id, em_payload, timeout_sec=120)
+            img_url = _extract_fal_image_url(res)
+            if img_url:
+                used_m = em_id
+                break
+        except CreativeBalanceError:
+            raise
+        except Exception as exc:
+            logger.warning(f"Scene image generator '{em_id}' note: {exc}")
+            continue
+    if not img_url:
+        return None, ""
+    raw_tmp = dest_path.with_name(f"raw_{dest_path.name}")
+    try:
+        with requests.get(img_url, timeout=45) as r:
+            r.raise_for_status()
+            raw_tmp.write_bytes(r.content)
+        w, h = frame_size
+        prepare_fullbleed_vertical_9x16_image(str(raw_tmp), dest_path, width=w, height=h)
+        return str(dest_path), used_m
+    finally:
+        raw_tmp.unlink(missing_ok=True)
+
+
+def _audit_anchor_keyframe_vision(
+    anchor_path: str,
+    product_image_url: str,
+    product_name: str,
+    gemini_client: Optional[Any],
+) -> Tuple[bool, str]:
+    """
+    Fast pre-OmniHuman Gemini Vision sanity gate (~$0.0005):
+    detects detached/floating third hands or mismatched product colors BEFORE spending $0.50+ on Lip-Sync.
+    Fails open if gemini_client is unavailable so it never blocks valid runs.
+    """
+    if gemini_client is None:
+        return True, ""
+    try:
+        from google.genai import types as g_types
+
+        anchor_im = _load_image_from_source(anchor_path)
+        anchor_im.thumbnail((768, 768), Image.Resampling.LANCZOS)
+        abuf = BytesIO()
+        anchor_im.save(abuf, format="JPEG", quality=85)
+        parts: List[Any] = [g_types.Part.from_bytes(data=abuf.getvalue(), mime_type="image/jpeg")]
+        try:
+            prod_im = _load_image_from_source(product_image_url)
+            prod_im.thumbnail((512, 512), Image.Resampling.LANCZOS)
+            pbuf = BytesIO()
+            prod_im.save(pbuf, format="JPEG", quality=85)
+            parts.append(g_types.Part.from_bytes(data=pbuf.getvalue(), mime_type="image/jpeg"))
+        except Exception:
+            pass
+
+        audit_prompt = (
+            f"Audit Image 1 (an AI-composited UGC selfie holding '{product_name}') against Image 2 (the real product reference).\n"
+            "Return STRICT JSON ONLY: {\"passed\": true|false, \"reason\": \"short explanation\"}.\n"
+            "Set passed=false ONLY IF ANY of these critical defects appear in Image 1:\n"
+            "1. A detached, floating, or extra THIRD hand/arm emerging unnaturally from the chest or bottom frame.\n"
+            "2. Severely deformed fingers gripping the object.\n"
+            "3. The held object clearly has the wrong color/shape compared to Image 2.\n"
+            "Otherwise set passed=true."
+        )
+        for vm in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
+            try:
+                resp = gemini_client.models.generate_content(
+                    model=vm,
+                    contents=[audit_prompt, *parts],
+                    config=g_types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.1,
+                    ),
+                )
+                txt = (getattr(resp, "text", None) or "").strip()
+                if txt:
+                    data = json.loads(txt)
+                    return bool(data.get("passed", True)), str(data.get("reason") or "")
+            except Exception:
+                continue
+    except Exception as exc:
+        logger.debug(f"Anchor Vision QA skipped gracefully: {exc}")
+    return True, ""
+
+
+def generate_avatar_holding_product_keyframe(
+    avatar_image_url: str,
+    product_image_url: str,
+    product_name: str,
+    output_dir: Path,
+    run_uid: str,
+    anchor_prompt: Optional[str] = None,
+    cache_dir: Optional[Path] = None,
+    frame_size: Tuple[int, int] = (720, 1280),
+    gemini_client: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Creates the Scene 1 Anchor Keyframe (~$0.039 once per run):
+    re-frames the UGC human avatar into a natural arm's-length medium chest-up selfie holding the exact
+    canonical product to the side of the face/chest with ONE anatomically connected arm/hand (preventing
+    floating third hands), verified by a fast Gemini Vision QA gate with 1x auto-retry before Lip-Sync.
+    """
+    cache_key = "composite_avatar_product"
+    cached = _load_cached_media(cache_dir, cache_key, min_bytes=500)
+    if cached:
+        logger.info(f"♻️ Composite Product-in-Hand keyframe cache-dən yükləndi: {cached.get('file_path')}")
+        return cached
+
+    keys = get_fal_api_keys()
+    if not keys:
+        raise CreativeBalanceError("fal", "FAL_KEY təyin edilməyib.", "https://fal.ai/dashboard/billing")
+    auth_headers = {"Authorization": f"Key {keys[0]}"}
+
+    try:
+        avatar_ref = _resolve_avatar_url(avatar_image_url, auth_headers)
+    except Exception:
+        return {"file_path": avatar_image_url, "cost_usd": 0.0, "model": "avatar_direct_fallback", "from_cache": False, "fallback_used": True}
+
+    if not product_image_url:
+        return {"file_path": avatar_image_url, "cost_usd": 0.0, "model": "avatar_direct_fallback", "from_cache": False, "fallback_used": True}
+
+    prod_ref = (
+        product_image_url
+        if product_image_url.startswith("http")
+        else _file_to_data_uri_or_fal_url(product_image_url, headers=auth_headers)
+    )
+    anatomy_lock = (
+        "CRITICAL FRAMING & ANATOMY: Re-frame into a pulled-back medium chest-up / waist-up arm's-length iPhone selfie shot "
+        "so the person's full shoulder, upper arm, forearm, and ONE natural hand holding the exact product from Image 2 "
+        "are clearly connected and positioned naturally to the side of their face/shoulder (other arm relaxed off-camera holding the phone). "
+        "NEVER create a detached floating hand from the bottom edge, NEVER show three arms or extra fingers, "
+        "preserve exact product color, screen, and geometry from Image 2, full-bleed 9:16, no text, no watermark."
+    )
+    base_prompt = (anchor_prompt or "").strip() or (
+        f"Candid authentic vertical 9:16 iPhone front-camera selfie photo of the exact person from Image 1 "
+        f"smiling warmly toward the camera while holding the exact {product_name} from Image 2 in one hand "
+        f"beside their shoulder in a bright sunlit modern room."
+    )
+    prompt = f"{base_prompt} {anatomy_lock}"
+    dest = output_dir / f"anchor_avatar_product_{run_uid}.jpg"
+    total_cost = 0.0
+    try:
+        logger.info(f"📸 Generating shared Product-in-Hand Anchor Keyframe for '{product_name}' via nano-banana/edit...")
+        saved_path, used_m = _submit_image_edit_pair(
+            prompt=prompt,
+            ref_image_urls=[avatar_ref, prod_ref],
+            dest_path=dest,
+            frame_size=frame_size,
+        )
+        if saved_path:
+            total_cost = round(total_cost + SCENE_GEN_COST_PER_IMAGE_USD, 3)
+            qa_ok, qa_reason = _audit_anchor_keyframe_vision(saved_path, product_image_url, product_name, gemini_client)
+            if not qa_ok:
+                logger.warning(f"🔁 Anchor Keyframe Vision QA FAIL ({qa_reason[:120]}) — 1x avtomatik düzəlişlə yenidən yaradılır...")
+                retry_prompt = (
+                    f"{base_prompt} FIX REQUIRED ({qa_reason[:100]}): Pull camera further back to waist-up medium shot "
+                    "showing ONLY ONE arm raised naturally to hold the exact product from Image 2 beside the cheek/shoulder, "
+                    "keep the second arm completely out of frame holding the camera, strictly two arms total, realistic 5-finger grip, "
+                    "exact product colors and shape from Image 2, full-bleed 9:16, no text."
+                )
+                retry_path, retry_m = _submit_image_edit_pair(
+                    prompt=retry_prompt,
+                    ref_image_urls=[avatar_ref, prod_ref],
+                    dest_path=dest,
+                    frame_size=frame_size,
+                )
+                if retry_path:
+                    saved_path, used_m = retry_path, retry_m
+                    total_cost = round(total_cost + SCENE_GEN_COST_PER_IMAGE_USD, 3)
+
+            meta = {
+                "file_path": saved_path,
+                "cost_usd": total_cost,
+                "model": used_m,
+                "from_cache": False,
+                "fallback_used": False,
+            }
+            _save_cached_media(cache_dir, cache_key, meta)
+            logger.info(f"✅ Product-in-Hand Anchor Keyframe hazır oldu: {Path(saved_path).name} ({used_m})")
+            return meta
+    except CreativeBalanceError:
+        raise
+    except Exception as exc:
+        logger.warning(f"Product-in-Hand Anchor Keyframe fallback to direct avatar ({exc})")
+
+    return {"file_path": avatar_image_url, "cost_usd": 0.0, "model": "avatar_direct_fallback", "from_cache": False, "fallback_used": True}
+
+
 def generate_product_scene_images(
     existing_image_urls: List[str],
     product_name: str,
@@ -813,11 +1070,18 @@ def generate_product_scene_images(
     run_uid: str,
     target_count: int = 3,
     frame_size: Tuple[int, int] = (720, 1280),
+    avatar_image_url: Optional[str] = None,
+    custom_scene_prompts: Optional[List[str]] = None,
+    use_ugc_composite_scenes: bool = True,
+    cache_dir: Optional[Path] = None,
+    anchor_keyframe_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Ensures at least `target_count` (3) distinct 9:16 studio-framed images exist for multi-clip AI B-Roll:
-      - Uses all verified Stage 1 / user-uploaded images first ($0 extra)
-      - If fewer than 3 unique images exist, generates missing lifestyle angles via fal-ai/nano-banana/edit ($0.039/img)
+    Ensures `target_count` (3) cohesive vertical 9:16 UGC storyboard images exist for multi-clip AI B-Roll:
+      - SINGLE CANONICAL HERO PRODUCT LOCK: Always locks ALL 3 B-Roll scenes onto `existing_image_urls[0]`
+        (never rotating through mismatched web-scraped gallery_urls[1]/[2] that can depict different models).
+      - VISUAL CONTINUITY CHAINING: Passes `[anchor_keyframe_path or avatar_image_url, canonical_hero_product]`
+        so clothing, skin tone, room lighting, and product geometry stay 100% consistent across Scenes 1 & 2.
     """
     keys = get_fal_api_keys()
     if not keys:
@@ -833,22 +1097,106 @@ def generate_product_scene_images(
         raise ValueError("B-Roll səhnələri üçün heç bir məhsul şəkli tapılmadı.")
 
     w, h = frame_size
-    prepared_paths: List[str] = []
+    # Always prepare canonical hero fallback first so even fallback never injects an unrelated image
+    canonical_hero_src = unique_sources[0]
+    fallback_paths: List[str] = []
     for idx, src in enumerate(unique_sources[:target_count]):
         dest = output_dir / f"broll_src_{idx+1}_{run_uid}.jpg"
         try:
             prepare_vertical_9x16_studio_frame(src, dest, width=w, height=h)
-            prepared_paths.append(str(dest))
+            fallback_paths.append(str(dest))
         except Exception as exc:
             logger.warning(f"B-Roll source image #{idx+1} skip note ({exc})")
 
-    if not prepared_paths:
+    if not fallback_paths:
         raise ValueError("Mövcud məhsul şəkillərindən heç biri endirilə bilmədi.")
 
     generated_count = 0
     gen_cost = 0.0
     models_used: List[str] = []
 
+    if use_ugc_composite_scenes:
+        continuity_src = anchor_keyframe_path or avatar_image_url
+        continuity_ref: Optional[str] = None
+        if continuity_src:
+            try:
+                continuity_ref = _resolve_avatar_url(continuity_src, auth_headers)
+            except Exception:
+                continuity_ref = None
+        canonical_prod_ref = (
+            canonical_hero_src
+            if canonical_hero_src.startswith("http")
+            else _file_to_data_uri_or_fal_url(canonical_hero_src, headers=auth_headers)
+        )
+        # Strict Single Canonical Hero Product Lock: ALL 3 scenes receive the EXACT SAME canonical hero product!
+        locked_refs = [continuity_ref, canonical_prod_ref] if continuity_ref else [canonical_prod_ref]
+
+        default_ugc_prompts = [
+            (
+                f"First-person POV close-up vertical 9:16 iPhone photo of the same creator's realistic hands from Image 1 "
+                f"holding and inspecting the EXACT {product_name} from Image 2 (front view, matching exact body color, screen, and shape) "
+                f"in the same bright sunlit room, shallow depth of field, full-bleed 9:16, no text, no watermark"
+            ),
+            (
+                f"Candid vertical 9:16 iPhone medium lifestyle shot of the exact creator from Image 1 "
+                f"actively using/demonstrating the EXACT {product_name} from Image 2 in the same sunlit room and outfit, "
+                f"natural posture, preserve exact product colors and design from Image 2, full-bleed 9:16, no text"
+            ),
+            (
+                f"Crisp 45-degree macro commercial lifestyle close-up of the EXACT {product_name} from Image 2 in action "
+                f"showcasing its exact color, front display/detail, and real-world payoff in matching natural daylight, "
+                f"full-bleed vertical 9:16 shot on iPhone, preserve exact product geometry from Image 2, no text, no logos"
+            ),
+        ]
+        cleaned_custom = [str(p).strip() for p in (custom_scene_prompts or []) if isinstance(p, str) and len(str(p).strip()) >= 15]
+        ugc_paths: List[str] = []
+
+        for gi in range(target_count):
+            ckey = f"ugc_broll_img_{gi+1}"
+            cached_img = _load_cached_media(cache_dir, ckey, min_bytes=500)
+            if cached_img:
+                ugc_paths.append(str(cached_img["file_path"]))
+                continue
+
+            base_p = cleaned_custom[gi] if gi < len(cleaned_custom) else default_ugc_prompts[gi % len(default_ugc_prompts)]
+            prompt = (
+                f"{base_p} STRICT CONSISTENCY LOCK: Must show the EXACT SAME product color, shape, and front details "
+                f"from Image 2 (do NOT change color or invent a different device) and matching person/room lighting from Image 1."
+            )
+
+            dest_gen = output_dir / f"broll_ugc_scene_{gi+1}_{run_uid}.jpg"
+            saved_p: Optional[str] = None
+            used_m = ""
+            try:
+                logger.info(f"Generating cohesive UGC B-Roll keyframe #{gi+1}/{target_count} via nano-banana/edit (Hero Product Lock)...")
+                saved_p, used_m = _submit_image_edit_pair(
+                    prompt=prompt,
+                    ref_image_urls=locked_refs,
+                    dest_path=dest_gen,
+                    frame_size=frame_size,
+                )
+            except CreativeBalanceError:
+                raise
+            except Exception as exc:
+                logger.warning(f"UGC keyframe #{gi+1} edit note ({exc}); falling back to product frame")
+
+            if saved_p:
+                ugc_paths.append(saved_p)
+                generated_count += 1
+                gen_cost = round(gen_cost + SCENE_GEN_COST_PER_IMAGE_USD, 3)
+                models_used.append(used_m)
+                _save_cached_media(cache_dir, ckey, {"file_path": saved_p, "model": used_m, "cost_usd": SCENE_GEN_COST_PER_IMAGE_USD})
+            else:
+                ugc_paths.append(fallback_paths[gi % len(fallback_paths)])
+
+        return {
+            "image_paths": ugc_paths,
+            "generated_count": generated_count,
+            "cost_usd": round(gen_cost, 3),
+            "models_used": models_used,
+        }
+
+    prepared_paths = list(fallback_paths)
     if len(prepared_paths) < target_count:
         hero_ref = _file_to_data_uri_or_fal_url(prepared_paths[0], headers=auth_headers)
         angle_prompts = [
@@ -866,35 +1214,15 @@ def generate_product_scene_images(
         need_n = target_count - len(prepared_paths)
         for gi in range(need_n):
             prompt = angle_prompts[gi % len(angle_prompts)]
-            edit_models = [
-                ("fal-ai/nano-banana/edit", {"prompt": prompt, "image_urls": [hero_ref], "aspect_ratio": "9:16", "num_images": 1}),
-                ("fal-ai/flux-kontext/dev", {"prompt": prompt, "image_url": hero_ref, "aspect_ratio": "9:16", "num_images": 1}),
-            ]
-            img_url: Optional[str] = None
-            used_m = ""
-            for em_id, em_payload in edit_models:
-                try:
-                    logger.info(f"Generating missing B-Roll angle #{len(prepared_paths)+1}/{target_count} via {em_id}...")
-                    res = submit_fal_queue(em_id, em_payload, timeout_sec=120)
-                    img_url = _extract_fal_image_url(res)
-                    if img_url:
-                        used_m = em_id
-                        break
-                except CreativeBalanceError:
-                    raise
-                except Exception as exc:
-                    logger.warning(f"Scene image generator '{em_id}' note: {exc}")
-                    continue
-
-            if img_url:
-                raw_gen = output_dir / f"broll_gen_{gi+1}_{run_uid}.jpg"
-                prepared_gen = output_dir / f"broll_src_gen_{gi+1}_{run_uid}.jpg"
-                with requests.get(img_url, timeout=45) as r:
-                    r.raise_for_status()
-                    raw_gen.write_bytes(r.content)
-                prepare_vertical_9x16_studio_frame(str(raw_gen), prepared_gen, width=w, height=h)
-                raw_gen.unlink(missing_ok=True)
-                prepared_paths.append(str(prepared_gen))
+            dest_gen = output_dir / f"broll_src_gen_{gi+1}_{run_uid}.jpg"
+            saved_p, used_m = _submit_image_edit_pair(
+                prompt=prompt,
+                ref_image_urls=[hero_ref],
+                dest_path=dest_gen,
+                frame_size=frame_size,
+            )
+            if saved_p:
+                prepared_paths.append(saved_p)
                 generated_count += 1
                 gen_cost = round(gen_cost + SCENE_GEN_COST_PER_IMAGE_USD, 3)
                 models_used.append(used_m)
@@ -915,7 +1243,7 @@ def _pending_req_path(cache_dir: Path, cache_key: str) -> Path:
     return cache_dir / f"{cache_key}.pending.json"
 
 
-def _load_cached_media(cache_dir: Optional[Path], cache_key: Optional[str]) -> Optional[Dict[str, Any]]:
+def _load_cached_media(cache_dir: Optional[Path], cache_key: Optional[str], min_bytes: int = 10000) -> Optional[Dict[str, Any]]:
     if not cache_dir or not cache_key:
         return None
     meta_p = _cache_meta_path(cache_dir, cache_key)
@@ -924,7 +1252,7 @@ def _load_cached_media(cache_dir: Optional[Path], cache_key: Optional[str]) -> O
     try:
         meta = json.loads(meta_p.read_text(encoding="utf-8"))
         fp = Path(meta.get("file_path") or "")
-        if fp.exists() and fp.stat().st_size >= 10000:
+        if fp.exists() and fp.stat().st_size >= min_bytes:
             meta["from_cache"] = True
             return meta
     except Exception:
@@ -1264,7 +1592,10 @@ def generate_shared_ai_broll_clips(
         framed_path = output_dir / f"broll_framed_{idx+1}_{run_uid}.jpg"
         try:
             try:
-                prepare_vertical_9x16_studio_frame(raw_img, framed_path, width=frame_wh[0], height=frame_wh[1])
+                if _is_portrait_9x16_source(raw_img):
+                    prepare_fullbleed_vertical_9x16_image(raw_img, framed_path, width=frame_wh[0], height=frame_wh[1])
+                else:
+                    prepare_vertical_9x16_studio_frame(raw_img, framed_path, width=frame_wh[0], height=frame_wh[1])
                 img_ref = _file_to_data_uri_or_fal_url(str(framed_path), headers=auth_headers)
             except Exception:
                 img_ref = raw_img if raw_img.startswith("http") else _file_to_data_uri_or_fal_url(raw_img, headers=auth_headers)
@@ -1422,11 +1753,11 @@ def generate_realistic_ai_avatar(
 
     extra = f", {style_prompt.strip()}" if style_prompt and style_prompt.strip() else ""
     prompt = (
-        f"Candid hyper-realistic vertical 9:16 smartphone selfie portrait photo of a friendly authentic {g_txt}, "
-        f"age {age_group}, looking directly into the camera lens with a warm confident natural smile, "
-        f"head and shoulders clearly framed centered for talking-head video, natural skin texture with pores, "
-        f"subtle natural lighting in a {niche_env}{extra}, shot on iPhone 15 Pro, raw authentic UGC creator photo, "
-        "no text, no watermark, no studio AI plastic skin, no extra hands"
+        f"Candid hyper-realistic vertical 9:16 iPhone selfie photo of a friendly everyday {g_txt}, age {age_group}, "
+        f"pulled-back medium chest-up / waist-up arm's-length framing with relaxed shoulders and open breathing room beside the torso "
+        f"(NOT a tight cropped headshot, NOT both arms stretched toward the lens), looking directly into the camera with a warm natural smile, "
+        f"authentic everyday skin texture with natural pores, soft window daylight in a {niche_env}{extra}, "
+        f"raw unedited iPhone 15 Pro UGC creator look, no text, no watermark, no glossy AI plastic skin, no extra hands"
     )
 
     models = [

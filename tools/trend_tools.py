@@ -8,7 +8,7 @@ import requests
 from tools.rapidapi_tiktok import get_real_tiktok_trends_for_category
 from tools import amazon_movers
 from tools.amazon_tracker import DASHBOARD_TO_AMAZON_SLUGS
-from tools.radar_common import contains_any, load_radar_config
+from tools.radar_common import CATEGORY_KEYWORDS, contains_any, load_radar_config
 
 logger = logging.getLogger(__name__)
 
@@ -40,20 +40,7 @@ def _fetch_live_google_14d_trends(query: str, limit: int = 5) -> List[Dict[str, 
     return []
 
 
-_CATEGORY_KEYWORDS: Dict[str, List[str]] = {
-    "electronics": ["earbud", "headphone", "earphone", "charger", "camera", "speaker", "watch", "phone", "led", "usb",
-                    "bluetooth", "wireless", "smart", "gimbal", "projector", "cable", "power bank", "drone", "keyboard"],
-    "home": ["home", "decor", "lamp", "light", "clean", "storage", "organizer", "humidifier", "vacuum", "diffuser",
-             "candle", "shelf", "curtain", "blanket"],
-    "beauty": ["skin", "hair", "beauty", "face", "makeup", "serum", "massager", "nail", "lash", "cream", "brush"],
-    "fashion": ["shirt", "dress", "jacket", "shoe", "bag", "jewelry", "ring", "necklace", "sock", "hat", "wear"],
-    "kitchen": ["kitchen", "cook", "blender", "cup", "bottle", "knife", "fryer", "coffee", "mug", "pan", "chopper"],
-    "fitness": ["fitness", "gym", "workout", "yoga", "resistance", "massage", "dumbbell", "band", "jump rope"],
-    "kids": ["kid", "toy", "baby", "child", "puzzle", "plush"],
-    "pet": ["pet", "dog", "cat", "puppy", "leash", "collar", "litter"],
-    "automotive": ["car", "auto", "vehicle", "dash", "tire", "windshield"],
-    "outdoor": ["outdoor", "camp", "travel", "hiking", "tent", "flashlight", "portable"],
-}
+_CATEGORY_KEYWORDS = CATEGORY_KEYWORDS
 _STOPWORDS = {"gadgets", "tools", "items", "products", "supplies", "accessories", "gear", "equipment",
               "viral", "trending", "decor", "household", "personal", "care", "and", "tech"}
 

@@ -2,7 +2,6 @@
 External data behind the winning-product score, with caching:
 
 * Google Trends series through the Apify actor ``apify/google-trends-scraper`` (paid, 72h cache);
-* CJ Dropshipping candidates and freight (free quota, 24h cache);
 * retail price from the Shopify catalogue index;
 * how many SaaS users were already shown a product.
 
@@ -21,18 +20,26 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from tools import apify_adapter, cj_dropshipping_tool, economics_config, radar_common, radar_history
+from tools import apify_adapter, radar_common, radar_history
 from tools.product_clusters import core_title, match_score
-from tools.supplier_scorer import compute_text_similarity
 
 logger = logging.getLogger(__name__)
 
 
+_FULLWIDTH = str.maketrans({"，": ", ", "、": ", ", "；": "; ", "：": ": ", "｜": "|", "（": "(", "＆": "&", "－": "-"})
+
+
+def _sourcing_core(title: str) -> str:
+    # Amazon sellers write CJK punctuation; core_title splits only on ASCII, so one fullwidth
+    # comma used to glue the whole title into the query ("heating cute portab").
+    return core_title((title or "").translate(_FULLWIDTH)) or title
+
+
 def sourcing_query(title: str) -> str:
-    """2-3 word head-noun query used for Google Trends, CJ and the catalogue price search."""
+    """2-3 word head-noun query used for Google Trends and the catalogue price search."""
     from agents.product_research import _extract_sourcing_query  # lazy: agents import the LLM client
 
-    return _extract_sourcing_query(core_title(title) or title).lower()
+    return _extract_sourcing_query(_sourcing_core(title)).lower()
 
 
 def _fresh(fetched_at: Optional[str], hours: float) -> bool:
@@ -194,118 +201,6 @@ def get_trends(keywords: List[str], cfg: Dict[str, Any], *, fetch: bool) -> Dict
             if series:
                 result[kw] = {"series": series, "fetched_at": now, "url": _trends_url(kw, geo)}
     return result
-
-
-# ──────────────────────────── CJ DROPSHIPPING ────────────────────────────────
-
-def _same_product(query: str, name: str, min_similarity: int) -> bool:
-    """
-    Every query word must be in the CJ title. Similarity alone matched a toaster to a smart
-    clock; a missed supplier only leaves the margin unknown, a wrong one invents it.
-    """
-    return set(_words(query)) <= set(_words(name)) and compute_text_similarity(query, name) >= min_similarity
-
-
-def _relaxed_product(query: str, name: str, min_overlap: float, min_similarity: int) -> bool:
-    """
-    Looser match for long CJ titles and one missing modifier: the head noun (last query word)
-    must be in the title, with ``min_overlap`` of the query words and ``min_similarity``.
-    Measured with ``scripts/cj_match_eval.py`` before it is switched on.
-    """
-    words = _words(query)
-    title = set(_words(name))
-    if not words or words[-1] not in title:
-        return False
-    overlap = sum(1 for w in words if w in title) / len(words)
-    return overlap >= min_overlap and compute_text_similarity(query, name) >= min_similarity
-
-
-def match_kind(query: str, name: str, cfg: Dict[str, Any]) -> Optional[str]:
-    """``"strict"``, ``"relaxed"`` or ``None`` (not the same product)."""
-    if _same_product(query, name, int(cfg.get("min_similarity", 52))):
-        return "strict"
-    if _relaxed_product(query, name, float(cfg.get("relaxed_min_overlap", 0.6)),
-                        int(cfg.get("relaxed_min_similarity", 60))):
-        return "relaxed"
-    return None
-
-
-def strict_candidates(quote: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Candidates that passed the strict match (cache entries from before the relaxed rule have no tag)."""
-    return [c for c in (quote or {}).get("candidates", []) if c.get("match", "strict") == "strict"]
-
-
-def get_cj_quote(query: str, cfg: Dict[str, Any], *, fetch: bool) -> Optional[Dict[str, Any]]:
-    """
-    Relevance-checked CJ candidates for ``query``:
-    ``{"fetched_at", "candidates": [{"pid", "name", "cost", "listed", "url", "match"}]}``.
-    ``match`` is "strict" or "relaxed"; relaxed ones are used only when ``cj_relaxed_match`` is on.
-    ``None`` means "not known" (no cache and not allowed/able to fetch).
-    """
-    if not query:
-        return None
-    hit = _cache_get("cj_cache", query)
-    if hit:
-        ttl = float(cfg.get("ttl_hours", 24)) if hit["payload"] else float(cfg.get("empty_ttl_hours", 6))
-        if _fresh(hit["fetched_at"], ttl):
-            return {"fetched_at": hit["fetched_at"], "candidates": hit["payload"]}
-    if not fetch or not cj_dropshipping_tool.get_cj_access_token():
-        return None
-
-    time.sleep(float(cfg.get("request_delay_s", 1.2)))
-    raw = cj_dropshipping_tool.search_cj_products_live(query)
-    candidates = [
-        {"pid": p.get("id"), "name": p.get("name"), "cost": p.get("product_cost_usd"),
-         "listed": int(p.get("listed_count") or 0), "url": p.get("order_link"), "match": kind}
-        for p in raw
-        if (kind := match_kind(query, str(p.get("name") or ""), cfg))
-    ]
-    now = radar_common.utc_now_iso()
-    _cache_put("cj_cache", query, candidates, now)
-    return {"fetched_at": now, "candidates": candidates}
-
-
-def pick_cj_supplier(
-    quote: Dict[str, Any], retail: Optional[float], min_cost_share: float, allow_relaxed: bool = False
-) -> Optional[Dict[str, Any]]:
-    """
-    Cheapest of the first three plausible candidates, strict matches first. A cost above retail
-    is another product; a cost far below retail is usually a spare part or accessory.
-    """
-    if not retail:
-        return None
-    kinds = ("strict", "relaxed") if allow_relaxed else ("strict",)
-    for kind in kinds:
-        plausible = [
-            c for c in quote.get("candidates", [])
-            if c.get("match", "strict") == kind and c.get("cost") and retail * min_cost_share <= c["cost"] < retail
-        ][:3]
-        if plausible:
-            return min(plausible, key=lambda c: c["cost"])
-    return None
-
-
-def get_cj_freight(pid: str, cfg: Dict[str, Any], *, fetch: bool, country: str = "US") -> Optional[float]:
-    """CJ shipping cost of the first variant of ``pid`` to ``country`` (UK = GB), or ``None``
-    (also when CJ has no line to that country)."""
-    country = economics_config.iso_country(country)
-    key = f"freight:{country}:{pid}"
-    hit = _cache_get("cj_cache", key)
-    if hit and _fresh(hit["fetched_at"], float(cfg.get("ttl_hours", 24))):
-        return hit["payload"]
-    if not fetch or not pid:
-        return None
-    detail = cj_dropshipping_tool.get_cj_product_detail(pid) or {}
-    variants = detail.get("variants") or []
-    vid = str(variants[0].get("vid") or "") if variants else ""
-    if not vid:
-        return None
-    time.sleep(float(cfg.get("request_delay_s", 1.2)))
-    freight = cj_dropshipping_tool.calculate_cj_freight(vid, country)
-    if not freight or freight.get("shipping_usd") is None:
-        return None
-    _cache_put("cj_cache", key, freight["shipping_usd"], radar_common.utc_now_iso())
-    return freight["shipping_usd"]
 
 
 # ──────────────────────────── RETAIL PRICE FROM THE CATALOGUE ────────────────
