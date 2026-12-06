@@ -85,8 +85,13 @@ def test_prune(radar_dir):
         {"source": "amazon", "item_key": "old", "observed_at": _iso(200)},
         {"source": "amazon", "item_key": "new", "observed_at": _iso(1)},
     ])
-    assert rh.prune(days=120) == 1
+    with rh.connect() as conn:  # the Meta ad checks and the Gemini names of posts age out too
+        for table in ("ads_cache", "social_cache"):
+            conn.executemany(f"INSERT INTO {table} (cache_key, fetched_at, payload) VALUES (?, ?, '{{}}')",
+                             [("old", _iso(200)), ("new", _iso(1))])
+    assert rh.prune(days=120) == 3
     assert [r["item_key"] for r in _rows("observations")] == ["new"]
+    assert [r["cache_key"] for r in _rows("ads_cache")] == ["new"] == [r["cache_key"] for r in _rows("social_cache")]
 
 
 def test_amazon_scan_writes_history(radar_dir, monkeypatch):

@@ -84,6 +84,29 @@ def test_update_clusters_merges_across_sources_with_stable_ids(radar_dir):
     assert after["cluster_id"] == cluster["cluster_id"] and after["last_seen"] > cluster["last_seen"]
 
 
+def test_social_and_ad_items_join_clusters_and_keep_their_category(radar_dir, monkeypatch):
+    monkeypatch.setattr(rc, "load_radar_config", lambda: {
+        "amazon": {"exclude_brands": ["snoopy"]}, "shopify": {"exclude_terms": ["mystery box"]},
+    })
+    rh.add_observations([
+        _obs("amazon", "B0AAAAAAA1", "Electric Oil Dispenser Bottle, 500ml", 15.0, "home-garden", 5),
+        _obs("tiktok_video", "7715862382739754271", "electric oil dispenser bottle", None, "kitchen", 3),
+        _obs("instagram_post", "DQx1", "oil dispenser bottle", None, "kitchen", 2),
+        _obs("tiktok_shop", "17293", "Pet Hair Remover Roller", 12.0, "pet", 2),
+        _obs("meta_ad", "https://drop.com/products/lint", "Reusable Pet Hair Remover Roller", 24.0, "pet", 1),
+        # Amazon's brand list and Shopify's terms both apply to TikTok, Instagram and Meta titles
+        _obs("tiktok_video", "1", "snoopy peanuts coffee mug", None, "kitchen"),
+        _obs("instagram_post", "2", "pet mystery box toys", None, "pet"),
+    ])
+    assert pc.update_clusters() == {"new_members": 5, "new_clusters": 2, "clusters_total": 2}
+    with rh.connect() as conn:
+        clusters = {r["title"]: dict(r) for r in conn.execute("SELECT * FROM clusters")}
+    oil, lint = clusters["Electric Oil Dispenser Bottle, 500ml"], clusters["Pet Hair Remover Roller"]
+    assert {o["source"] for o in pc.cluster_observations(oil["cluster_id"])} == {"amazon", "tiktok_video", "instagram_post"}
+    assert {o["source"] for o in pc.cluster_observations(lint["cluster_id"])} == {"tiktok_shop", "meta_ad"}
+    assert lint["category"] == "pet"  # written by the adapter in the dashboard's terms, not an Amazon slug
+
+
 def test_same_words_far_price_get_distinct_ids(radar_dir):
     rh.add_observations([
         _obs("amazon", "B0AAAAAAA1", "Oil Dispenser Bottle", 8.0, "kitchen", 2),

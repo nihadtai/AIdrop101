@@ -32,5 +32,6 @@ def test_old_database_gets_the_new_columns(tmp_path, monkeypatch):
     with rh.connect() as conn:
         rows = {r["source"]: dict(r) for r in conn.execute("SELECT * FROM observations")}
         assert conn.execute("SELECT COUNT(*) FROM ads_cache").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM social_cache").fetchone()[0] == 0
     assert rows["amazon"]["title"] == "Old" and rows["amazon"]["views"] is None
     assert rows["meta_ad"]["views"] == 7 and rows["meta_ad"]["posted_at"].startswith("2026-10-01")
