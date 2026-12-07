@@ -15,6 +15,7 @@ import uuid
 import json
 import asyncio
 import logging
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -1773,6 +1774,28 @@ async def get_radar_sources():
         "rejected_reasons": rejected,
         "discovery": shopify_store_validator.settings(),
     }
+
+
+_SOURCE_YIELD_CACHE: Dict[str, Any] = {}
+_SOURCE_YIELD_TTL_S = 600
+
+
+@app.get("/api/radar/source-yield")
+async def get_radar_source_yield(refresh: bool = False):
+    """What each radar source cost this Apify cycle and what it brought Agent 1 (tools.source_yield).
+    Scoring every product takes seconds: the table is kept for ten minutes."""
+    from tools import source_yield
+
+    cached = _SOURCE_YIELD_CACHE.get("report")
+    if cached and not refresh and time.monotonic() - _SOURCE_YIELD_CACHE.get("at", 0.0) < _SOURCE_YIELD_TTL_S:
+        return {"success": True, **cached}
+    try:
+        rep = await asyncio.to_thread(source_yield.report)
+    except Exception as err:
+        logger.warning(f"Source yield report failed: {err}")
+        raise HTTPException(status_code=500, detail=f"Mənbə səmərəliliyi hesablanmadı: {err}")
+    _SOURCE_YIELD_CACHE.update(report=rep, at=time.monotonic())
+    return {"success": True, **rep}
 
 
 @app.post("/api/radar/discovered-stores/remove")

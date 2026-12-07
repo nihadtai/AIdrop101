@@ -1754,6 +1754,22 @@
                     </div>
                 </div>
 
+                <!-- MƏNBƏ SƏMƏRƏLİLİYİ: HƏR MƏNBƏNİN XƏRCİ VƏ 1-Cİ AGENTƏ GƏTİRDİYİ (tools/source_yield.py) -->
+                <div style="background: #0f0f23; border: 1px solid #232345; border-radius: 10px; padding: 14px 16px; margin-bottom: 22px;">
+                    <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 10px; flex-wrap: wrap;">
+                        <h4 style="margin: 0; color: #fff; font-size: 14px; font-weight: 700;">📊 Mənbə səmərəliliyi</h4>
+                        <span style="display: flex; gap: 10px; align-items: baseline;">
+                            <span id="radarYieldSince" style="font-size: 12px; color: #8892b0;">Yüklənir...</span>
+                            <button onclick="fetchSourceYield(true)" style="background: #191932; border: 1px solid #2d2d55; color: #c9c9e8; border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer;">Yenilə</button>
+                        </span>
+                    </div>
+                    <div id="radarSourceYield" style="font-size: 12px; color: #c9c9e8; overflow-x: auto;"></div>
+                    <div style="font-size: 11px; color: #64748b; margin-top: 8px;">
+                        Keçən: brend, qadağan söz, satış siqnalı və marja üçün kifayət edən qiymət yoxlamasından keçən məhsul (pulsuz, keşdən hesablanır).
+                        Marjalı: 1688 tədarükçüsü tapılıb. Bir məhsulu iki mənbə görübsə, hər ikisinə sayılır.
+                    </div>
+                </div>
+
                 <!-- TABS & SIGNALS GRID -->
                 <div style="display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; border-bottom: 1px solid #252545; padding-bottom: 12px;">
                     <button id="btnRadarTabUnified" onclick="switchRadarTab('unified')" class="btn" style="background: #06d6a0; color: #000; font-weight: 800; padding: 9px 20px; font-size: 13.5px; border-radius: 8px;">
@@ -4806,6 +4822,7 @@
                 fetchRadarData();
                 fetchRadarSubscribers();
                 fetchRadarSources();
+                fetchSourceYield(false);
             }
         }
 
@@ -4921,6 +4938,48 @@
                     ${cap ? `<div style="height: 4px; background: #23234a; border-radius: 2px; margin-top: 3px;"><div style="height: 4px; width: ${(share * 100).toFixed(1)}%; background: ${color}; border-radius: 2px;"></div></div>` : ''}
                 </div>`;
             }).join('');
+        }
+
+        async function fetchSourceYield(refresh) {
+            const sinceEl = document.getElementById('radarYieldSince');
+            const tableEl = document.getElementById('radarSourceYield');
+            if (!sinceEl || !tableEl) return;
+            sinceEl.textContent = 'Hesablanır...';
+            try {
+                const res = await fetch('/api/radar/source-yield' + (refresh ? '?refresh=true' : ''));
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || res.status);
+                renderSourceYield(data);
+            } catch (e) {
+                sinceEl.textContent = '';
+                tableEl.innerHTML = `<span style="color: #ef476f;">${escapeHTML(String(e.message || e))}</span>`;
+            }
+        }
+
+        function renderSourceYield(data) {
+            const sinceEl = document.getElementById('radarYieldSince');
+            const tableEl = document.getElementById('radarSourceYield');
+            sinceEl.textContent = `${String(data.since || '').slice(0, 10)} tarixindən · Apify ${money(data.spent_usd)}`;
+            const th = 'text-align: right; padding: 4px 8px; color: #8892b0; font-weight: 600; white-space: nowrap;';
+            const td = 'text-align: right; padding: 4px 8px; white-space: nowrap;';
+            const cols = [
+                ['observations', 'Müşahidə'], ['clusters', 'Məhsul'], ['passing', 'Keçən'],
+                ['with_margin', 'Marjalı'], ['offered', 'Təklif'], ['approved', 'Təsdiq'],
+            ];
+            const rows = (data.rows || []).map(r => `<tr style="border-top: 1px solid #1c1c3a;">
+                <td style="padding: 4px 8px; white-space: nowrap;">${escapeHTML(r.label)}</td>
+                <td style="${td}">${r.paid ? money(r.spent_usd) : '<span style="color: #64748b;">pulsuz</span>'}</td>
+                ${cols.map(([k]) => `<td style="${td}">${Number(r[k] || 0)}</td>`).join('')}
+                <td style="${td}">${r.usd_per_passing != null ? '$' + Number(r.usd_per_passing).toFixed(3) : '<span style="color: #64748b;">–</span>'}</td>
+            </tr>`).join('');
+            const lookups = (data.lookups || []).map(x => `${escapeHTML(x.label)} ${money(x.spent_usd)}`).join(' · ');
+            tableEl.innerHTML = `<table style="width: 100%; border-collapse: collapse;">
+                <thead><tr>
+                    <th style="${th} text-align: left;">Mənbə</th><th style="${th}">Xərc</th>
+                    ${cols.map(([, label]) => `<th style="${th}">${label}</th>`).join('')}
+                    <th style="${th}" title="Mənbənin xərci / keçən məhsul">$ / keçən</th>
+                </tr></thead><tbody>${rows}</tbody></table>
+                <div style="margin-top: 8px; color: #8892b0;">1-ci agentin yoxlamaları: ${lookups} · göstərilən ${Number(data.offered || 0)}, təsdiqlənən ${Number(data.approved || 0)}</div>`;
         }
 
         function renderDiscoveredStores(data) {
