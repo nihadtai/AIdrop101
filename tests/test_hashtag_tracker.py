@@ -257,7 +257,8 @@ def test_social_velocity_counts_views_creators_and_freshness():
 
     one = ws.velocity_pillar(rows[2:], {}, False, CFG, NOW)
     assert one.partial and one.details["parts"]["views"] == 15.8  # 80k plays: half way from 10k to 1M (log)
-    assert ws.velocity_pillar(rows[2:], {}, False, CFG, NOW + timedelta(days=8)).stale
+    assert not ws.velocity_pillar(rows[2:], {}, False, CFG, NOW + timedelta(days=8)).stale  # read weekly
+    assert ws.velocity_pillar(rows[2:], {}, False, CFG, NOW + timedelta(days=9)).stale
 
 
 def test_a_platform_counts_once_for_the_cross_platform_bonus():

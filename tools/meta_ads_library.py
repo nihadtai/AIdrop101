@@ -6,8 +6,10 @@ Meta Ad Library: products advertised on Facebook and Instagram
 Instagram placements) with the Apify actor ``curious_coder/facebook-ads-library-scraper`` and
 turns them into two things:
 
-* **products**: an ad that lands on a Shopify product page (``/products/<handle>``) is read from
-  the store's public ``/products/<handle>.json`` (title, price, image, free). Ads of one product
+* **products**: an ad that lands on a Shopify product page (``/products/<handle>``) is looked up
+  in the store's public catalogue (``/products.json``, at most ``catalogue_pages`` pages, once per
+  store and run), or else read from ``/products/<handle>.json`` (title, price, image, free); a
+  store that answers 429 is left alone for the rest of the run (``ProductReader``). Ads of one product
   are merged and recorded as a ``meta_ad`` observation: ``views`` = active ads (with their
   variations), ``posted_at`` = start of the oldest active ad, ``origin`` = the store.
 * **stores**: every advertiser domain goes to ``shopify_store_validator.consider_candidates``,
@@ -27,6 +29,7 @@ and how many started in the last ``new_days``. Cached in ``ads_cache`` for ``ttl
 
     python -m tools.meta_ads_library --discover kitchen [--max 30]
     python -m tools.meta_ads_library --check "vegetable chopper" "slow feeder bowl"
+    python -m tools.meta_ads_library --reread all     # products of the last searches again, free
 """
 
 from __future__ import annotations
@@ -54,7 +57,8 @@ DEFAULTS: Dict[str, Any] = {
     "country": "US",
     "ads_per_query": 30,
     "queries_per_run": 2,
-    "ttl_hours": 96,
+    "ttl_hours": 168,
+    "catalogue_pages": 2,  # of 250 products, read once per advertised store and run
     "retry_after_hours": 12,
     "start_usd": 0.00005,
     "per_result_usd": 0.00075,
@@ -144,16 +148,26 @@ def _age_days(iso: Optional[str], now: datetime) -> Optional[float]:
 
 # ──────────────────────────── PRODUCTS ───────────────────────────────────────
 
-def fetch_shopify_product(domain: str, handle: str, http: PoliteSession) -> Optional[Dict[str, Any]]:
-    """Title, lowest price and first image of ``/products/<handle>.json``; ``None`` when not Shopify."""
+def fetch_shopify_product(
+    domain: str, handle: str, http: PoliteSession, *, limited: Optional[set] = None
+) -> Optional[Dict[str, Any]]:
+    """Title, lowest price and first image of ``/products/<handle>.json``; ``None`` when not Shopify.
+    A 429 adds the domain to ``limited``, so the caller leaves the store alone."""
     try:
         r = http.get(f"https://{domain}/products/{urllib.parse.quote(handle)}.json")
+        if r.status_code == 429 and limited is not None:
+            limited.add(domain)
         if r.status_code != 200 or "json" not in r.headers.get("content-type", ""):
             return None
         product = (r.json() or {}).get("product") or {}
     except Exception as err:
         logger.debug(f"Shopify product {domain}/{handle} not read: {err}")
         return None
+    return product_fields(product)
+
+
+def product_fields(product: Any) -> Optional[Dict[str, Any]]:
+    """Title, lowest price and first image of one Shopify product (a page or a catalogue entry)."""
     if not isinstance(product, dict):
         return None
     title = str(product.get("title") or "").strip()
@@ -173,6 +187,46 @@ def fetch_shopify_product(domain: str, handle: str, http: PoliteSession) -> Opti
     if image.startswith("//"):
         image = "https:" + image
     return {"title": title, "price": min(prices) if prices else None, "image": image}
+
+
+class ProductReader:
+    """
+    The advertised products of one discovery run. Each store's public catalogue is read once (at
+    most ``pages`` pages of 250), and a product page only for a handle the catalogue lacks: many
+    stores answer 429 to product pages while the catalogue is open. A store that answers 429 to
+    either is not asked again in the run.
+    """
+
+    def __init__(self, http: PoliteSession, pages: int):
+        self.http, self.pages = http, pages
+        self.catalogues: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self.limited: set = set()
+        self.from_catalogue = 0
+
+    def _catalogue(self, domain: str) -> Dict[str, Dict[str, Any]]:
+        if domain not in self.catalogues:
+            try:
+                status, products = shopify_store_validator.fetch_catalogue(domain, self.http, pages=self.pages)
+            except Exception as err:
+                logger.debug(f"Catalogue of {domain} not read: {err}")
+                status, products = 0, None
+            if status == 429:
+                self.limited.add(domain)
+            self.catalogues[domain] = {
+                str(p.get("handle") or "").lower(): p for p in products or [] if p.get("handle")
+            }
+        return self.catalogues[domain]
+
+    def read(self, domain: str, handle: str) -> Optional[Dict[str, Any]]:
+        if domain in self.limited:
+            return None
+        found = product_fields(self._catalogue(domain).get(handle.lower()))
+        if found:
+            self.from_catalogue += 1
+            return found
+        if domain in self.limited:
+            return None
+        return fetch_shopify_product(domain, handle, self.http, limited=self.limited)
 
 
 def product_category(title: str, searched: str) -> str:
@@ -276,27 +330,7 @@ def discover(
         state.update({"fetched_at": now_iso, "last_attempt_at": now_iso, "last_error": None, "last_ads": ads})
         snapshots.save(category, state)
         http = http or PoliteSession(min_delay_s=1.0, global_delay_s=0.6, use_browser_ua=False)
-        products = group_products([a for a in ads if shopify_store_validator.is_candidate_domain(a["domain"])])
-        observations = []
-        for url, g in products.items():
-            try:
-                product = fetch_shopify_product(g["domain"], g["handle"], http)
-            except Exception as err:  # one odd store must not lose the paid search
-                logger.warning(f"Advertised product {url} not read: {err}")
-                product = None
-            if not product:
-                continue
-            g.update(title=product["title"], price=product["price"], image=product["image"] or g["image"])
-            observations.append({
-                "source": "meta_ad", "item_key": url, "observed_at": now_iso, "origin": g["domain"],
-                "category": product_category(product["title"], category), "price": product["price"], "title": product["title"],
-                "image": g["image"], "url": url, "views": g["ads"], "posted_at": g["oldest_start"],
-            })
-        try:
-            recorded = radar_history.add_observations(observations)
-        except Exception as err:
-            logger.warning(f"Meta ad observations not recorded ({category}): {err}")
-            recorded = 0
+        read = _record_products(ads, category, now_iso, http, int(cfg["catalogue_pages"]))
 
         candidates = sorted(
             ({"domain": a["domain"], "category": category, "ad_started": a["started"],
@@ -313,16 +347,71 @@ def discover(
             "next_query": (start + len(queries)) % max(1, len((cfg.get("queries") or {}).get(category) or [1])),
             "queries": queries,
             "ads": len(ads), "rows": len(rows),
+            **read.pop("state"),
+        })
+        snapshots.save(category, state)
+    return {"ran": True, "category": category, "queries": queries, "rows": len(rows), "ads": len(ads),
+            **read, "stores": stores}
+
+
+def _record_products(
+    ads: List[Dict[str, Any]], category: str, observed_at: str, http: PoliteSession, pages: int
+) -> Dict[str, Any]:
+    """Read the advertised products from their stores and record them as ``meta_ad`` observations
+    at ``observed_at`` (the time of the paid search). Raises nothing."""
+    products = group_products([a for a in ads if shopify_store_validator.is_candidate_domain(a["domain"])])
+    reader = ProductReader(http, pages)
+    observations = []
+    for url, g in products.items():
+        try:
+            product = reader.read(g["domain"], g["handle"])
+        except Exception as err:  # one odd store must not lose the paid search
+            logger.warning(f"Advertised product {url} not read: {err}")
+            product = None
+        if not product:
+            continue
+        g.update(title=product["title"], price=product["price"], image=product["image"] or g["image"])
+        observations.append({
+            "source": "meta_ad", "item_key": url, "observed_at": observed_at, "origin": g["domain"],
+            "category": product_category(product["title"], category), "price": product["price"], "title": product["title"],
+            "image": g["image"], "url": url, "views": g["ads"], "posted_at": g["oldest_start"],
+        })
+    try:
+        recorded = radar_history.add_observations(observations)
+    except Exception as err:
+        logger.warning(f"Meta ad observations not recorded ({category}): {err}")
+        recorded = 0
+    return {
+        "products": len(observations), "from_catalogue": reader.from_catalogue,
+        "rate_limited": len(reader.limited), "recorded": recorded,
+        "state": {
+            "from_catalogue": reader.from_catalogue, "rate_limited": sorted(reader.limited),
             "products": [
                 {k: (sorted(v) if isinstance(v, set) else v) for k, v in g.items() if k != "ad_ids"}
                 for g in products.values() if g.get("title")
             ],
-        })
-        snapshots.save(category, state)
-    return {
-        "ran": True, "category": category, "queries": queries, "rows": len(rows), "ads": len(ads),
-        "products": len(observations), "recorded": recorded, "stores": stores,
+        },
     }
+
+
+def reread(category: str, *, http: Optional[PoliteSession] = None) -> Dict[str, Any]:
+    """
+    Read the products of the category's last paid search again (free: store pages only) and
+    record those missing, dated at that search; e.g. ads whose product pages answered 429 before
+    the catalogue lookup. Recording twice is harmless (``add_observations`` ignores duplicates).
+    """
+    category = category.strip().lower()
+    snapshots = radar_common.SnapshotStore("meta_ads")
+    with _LOCK:
+        state = snapshots.load(category) or {}
+        if not state.get("last_ads") or not state.get("fetched_at"):
+            return {"ran": False, "reason": "no_ads", "category": category}
+        http = http or PoliteSession(min_delay_s=1.0, global_delay_s=0.6, use_browser_ua=False)
+        read = _record_products(state["last_ads"], category, state["fetched_at"], http,
+                                int(discovery_config()["catalogue_pages"]))
+        state.update(read.pop("state"))
+        snapshots.save(category, state)
+    return {"ran": True, "category": category, "ads": len(state["last_ads"]), **read}
 
 
 # ──────────────────────────── AD CHECK OF A CANDIDATE ────────────────────────
@@ -486,6 +575,8 @@ def main(argv=None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--discover", metavar="KATEQORİYA")
     mode.add_argument("--check", nargs="+", metavar="AÇAR_SÖZ", help="namizədin reklam yoxlaması (keşdə yoxdursa ödənişli)")
+    mode.add_argument("--reread", nargs="+", metavar="KATEQORİYA",
+                      help="son axtarışın reklamlarından məhsulları yenidən oxu (pulsuz; 'all' = hamısı)")
     parser.add_argument("--max", type=int, help="hər sorğu üçün reklam sayı")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -501,6 +592,15 @@ def main(argv=None) -> int:
         checks = get_ad_checks(args.check, fetch=True)
         print(json.dumps(checks, ensure_ascii=False, indent=1, default=str))
         return 0 if checks else 1
+    if args.reread:
+        cats = args.reread if args.reread != ["all"] else sorted((discovery_config().get("queries") or {}))
+        results = [reread(c) for c in cats]
+        if any(r.get("recorded") for r in results):
+            from tools.product_clusters import update_clusters  # lazy: the radar worker does it after a scan
+
+            results.append({"clusters": update_clusters()})
+        print(json.dumps(results, ensure_ascii=False, indent=1, default=str))
+        return 0 if any(r.get("ran") for r in results) else 1
     result = discover(args.discover, force=True, max_ads=args.max)
     print(json.dumps(result, ensure_ascii=False, indent=1, default=str))
     return 0 if result.get("ran") else 1

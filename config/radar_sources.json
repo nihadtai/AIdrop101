@@ -458,7 +458,7 @@
       }
     },
     "hashtag": {
-      "_comment": "Viral videos of shopping hashtags via Apify clockworks/tiktok-hashtag-scraper ($0.002 a video, BRONZE): hashtags_per_run hashtags of the list in turn, results_per_hashtag videos each, every ttl_hours; videos older than max_age_days or with fewer than min_views plays are dropped, the product is named by Gemini (social.extract). 3 x 30 = $0.18 a run, ~$1.8 a month. Probe 2026-12-06, videos of the last 14 days among the first 10: tiktokshopfinds 10 (but most with < 1k plays), founditonamazon 5, gadgets 5, kitchengadgets 4, amazonfinds 3, homefinds 1, amazonmusthaves 1, tiktokmademebuyit 0 (the all-time top videos of 2022).",
+      "_comment": "Viral videos of shopping hashtags via Apify clockworks/tiktok-hashtag-scraper ($0.002 a video, BRONZE): hashtags_per_run hashtags of the list in turn, results_per_hashtag videos each, every ttl_hours; videos older than max_age_days or with fewer than min_views plays are dropped, the product is named by Gemini (social.extract). 3 x 30 = $0.18 a run, weekly since 2026-12-07 (was 72 h): ~$0.8 a month. Probe 2026-12-06, videos of the last 14 days among the first 10: tiktokshopfinds 10 (but most with < 1k plays), founditonamazon 5, gadgets 5, kitchengadgets 4, amazonfinds 3, homefinds 1, amazonmusthaves 1, tiktokmademebuyit 0 (the all-time top videos of 2022).",
       "enabled": true,
       "actor": "clockworks~tiktok-hashtag-scraper",
       "hashtags": ["founditonamazon", "gadgets", "kitchengadgets", "amazonfinds", "tiktokshopfinds", "petproducts", "beautyfinds", "carmusthaves"],
@@ -467,7 +467,7 @@
       "max_age_days": 30,
       "min_views": 50000,
       "min_likes": 2000,
-      "ttl_hours": 72,
+      "ttl_hours": 168,
       "retry_after_hours": 12,
       "start_usd": 0.0,
       "per_result_usd": 0.002,
@@ -476,7 +476,7 @@
   },
   "instagram": {
     "hashtag": {
-      "_comment": "Viral Reels and posts of shopping hashtags via Apify apify/instagram-hashtag-scraper ($0.0023 a post, BRONZE): as tiktok.hashtag; min_views = Reels plays, min_likes for photos and carousels. 2 x 30 = $0.14 a run, ~$1.4 a month. Probe 2026-12-06, posts of the last 14 days among the first 8-10: amazonfinds 10/10, founditonamazon 8/8, amazonmusthaves 7/8, kitchengadgets 4/8, tiktokmademebuyit 2/10, viralproducts 0/8. Captions often link the seller's store, which goes to the dropship store validator.",
+      "_comment": "Viral Reels and posts of shopping hashtags via Apify apify/instagram-hashtag-scraper ($0.0023 a post, BRONZE): as tiktok.hashtag; min_views = Reels plays, min_likes for photos and carousels. 2 x 30 = $0.14 a run, weekly like the TikTok hashtags so the two can be compared (tools/source_yield.py): ~$0.6 a month. Probe 2026-12-06, posts of the last 14 days among the first 8-10: amazonfinds 10/10, founditonamazon 8/8, amazonmusthaves 7/8, kitchengadgets 4/8, tiktokmademebuyit 2/10, viralproducts 0/8. Captions often link the seller's store, which goes to the dropship store validator.",
       "enabled": true,
       "actor": "apify~instagram-hashtag-scraper",
       "hashtags": ["founditonamazon", "amazonfinds", "amazonmusthaves", "kitchengadgets"],
@@ -485,7 +485,7 @@
       "max_age_days": 30,
       "min_views": 20000,
       "min_likes": 1000,
-      "ttl_hours": 72,
+      "ttl_hours": 168,
       "retry_after_hours": 12,
       "start_usd": 0.0,
       "per_result_usd": 0.0023,
@@ -501,14 +501,15 @@
     }
   },
   "meta": {
-    "_comment": "Meta Ad Library (Facebook + Instagram active ads) via Apify curious_coder/facebook-ads-library-scraper ($0.75 per 1000 ads + $0.00005 a run). discovery: once per ttl_hours per category, queries_per_run queries in turn, ads_per_query ads each; products from ads landing on a Shopify /products/ page, advertiser domains offered to the dropship store validator.",
+    "_comment": "Meta Ad Library (Facebook + Instagram active ads) via Apify curious_coder/facebook-ads-library-scraper ($0.75 per 1000 ads + $0.00005 a run). discovery: once per ttl_hours per category (weekly: 10 x 2 x 30 ads = ~$0.45 a week, ~$2 a month), queries_per_run queries in turn, ads_per_query ads each; products from ads landing on a Shopify /products/ page, looked up in the store's public catalogue (catalogue_pages pages of 250, once per store and run) or else its product page; a store answering 429 is left alone for the run. Advertiser domains are offered to the dropship store validator.",
     "discovery": {
       "enabled": true,
       "actor": "curious_coder~facebook-ads-library-scraper",
       "country": "US",
       "ads_per_query": 30,
       "queries_per_run": 2,
-      "ttl_hours": 96,
+      "ttl_hours": 168,
+      "catalogue_pages": 2,
       "retry_after_hours": 12,
       "start_usd": 5e-05,
       "per_result_usd": 0.00075,

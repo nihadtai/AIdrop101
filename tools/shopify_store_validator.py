@@ -104,18 +104,40 @@ def _most_common(items: List[str], n: int) -> List[Tuple[str, int]]:
     return sorted(counts.items(), key=lambda kv: -kv[1])[:n]
 
 
+def fetch_catalogue(
+    domain: str, http: PoliteSession, *, pages: int = 1, limit: int = 250
+) -> Tuple[int, Optional[List[Dict[str, Any]]]]:
+    """
+    The store's public ``/products.json``, up to ``pages`` pages of ``limit`` products: the HTTP
+    status of the last page asked and the products (``None`` when the first page is not a JSON
+    200). A 429 or any other answer ends the reading: nothing more is asked of the store.
+    Network errors raise.
+    """
+    products: List[Dict[str, Any]] = []
+    status = 0
+    for page in range(1, max(1, pages) + 1):
+        r = http.get(f"https://{domain}/products.json?limit={limit}" + (f"&page={page}" if page > 1 else ""))
+        status = r.status_code
+        if status != 200 or "json" not in r.headers.get("content-type", ""):
+            return status, (products if page > 1 else None)
+        batch = (r.json() or {}).get("products") or []
+        products += [p for p in batch if isinstance(p, dict)]
+        if len(batch) < limit:
+            break
+    return status, products
+
+
 def check_store(domain: str, http: PoliteSession, now: Optional[datetime] = None) -> Dict[str, Any]:
     """Verdict and measurements of one store; network errors are a result, never raised."""
     now = now or datetime.now(timezone.utc)
     out: Dict[str, Any] = {"domain": domain, "checks": {}, "verdict": "fail"}
     try:
-        r = http.get(f"https://{domain}/products.json?limit=250")
-        ok = r.status_code == 200 and "json" in r.headers.get("content-type", "")
-        products = r.json().get("products", []) if ok else []
+        status, products = fetch_catalogue(domain, http)
     except Exception as err:
         out["error"] = f"{type(err).__name__}: {err}"
         return out
-    out["status"] = r.status_code
+    ok, products = products is not None, products or []
+    out["status"] = status
     out["products"] = len(products)
     out["checks"]["catalogue"] = ok and len(products) >= MIN_PRODUCTS
     if not ok:

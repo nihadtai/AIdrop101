@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -132,7 +133,8 @@ def test_discover_records_products_and_offers_the_advertisers(meta):
 def test_discover_waits_for_the_ttl_and_rotates_the_queries(meta):
     mal.discover("kitchen", http=_Http(PRODUCTS), now=NOW)
     assert mal.discover("kitchen", now=NOW + timedelta(hours=10)) == {"ran": False, "reason": "fresh", "category": "kitchen"}
-    again = mal.discover("kitchen", http=_Http(PRODUCTS), now=NOW + timedelta(hours=97))
+    assert mal.discover("kitchen", now=NOW + timedelta(hours=100))["reason"] == "fresh"  # weekly
+    again = mal.discover("kitchen", http=_Http(PRODUCTS), now=NOW + timedelta(hours=169))
     assert again["queries"] == ["viral kitchen gadget", "kitchen gadget"] and len(meta["runs"]) == 2
 
 
@@ -144,8 +146,72 @@ def test_a_failed_search_is_not_retried_at_once(meta):
     assert len(meta["runs"]) == 1
 
 
+class _Store:
+    """Stores' public catalogues (pages of products, an HTTP status, or None = not Shopify);
+    every product page answers ``page_status``."""
+
+    def __init__(self, catalogues, page_status=429):
+        self.catalogues, self.page_status, self.urls = catalogues, page_status, []
+
+    def get(self, url):
+        self.urls.append(url)
+        parts = urllib.parse.urlsplit(url)
+        if parts.path != "/products.json":
+            return _Response(self.page_status, {})
+        pages = self.catalogues.get(parts.netloc)
+        if pages is None or isinstance(pages, int):
+            return _Response(pages or 404, {})
+        page = int(dict(urllib.parse.parse_qsl(parts.query)).get("page", 1))
+        return _Response(200, {"products": pages[page - 1] if page <= len(pages) else []})
+
+
+def test_the_catalogue_names_a_product_whose_page_is_rate_limited(meta):
+    filler = [{"handle": f"item-{i}", "title": f"Item {i}"} for i in range(250)]
+    chopper = {"handle": "portable-mini-food-chopper", **PRODUCTS["livowish.com/products/portable-mini-food-chopper.json"]}
+    http = _Store({"livowish.com": [filler, [chopper]], "theograce.com": 429})
+    result = mal.discover("kitchen", http=http, now=NOW)
+    assert result["products"] == 1 and result["from_catalogue"] == 1 and result["rate_limited"] == 1
+    with rh.connect() as conn:
+        row = conn.execute("SELECT title, price, image FROM observations WHERE source = 'meta_ad'").fetchone()
+    assert tuple(row) == ("Portable Mini Food Chopper", 24.99, "https://cdn.shopify.com/chopper.jpg")
+    # two catalogue pages of the chopper's store, one 429 of the other: no product page asked of either
+    assert sorted(http.urls) == ["https://livowish.com/products.json?limit=250",
+                                 "https://livowish.com/products.json?limit=250&page=2",
+                                 "https://theograce.com/products.json?limit=250"]
+    assert rc.SnapshotStore("meta_ads").load("kitchen")["rate_limited"] == ["theograce.com"]
+
+
+def test_reread_records_the_products_of_the_last_search_for_free(meta):
+    assert mal.reread("kitchen") == {"ran": False, "reason": "no_ads", "category": "kitchen"}
+    first = mal.discover("kitchen", http=_Http({}), now=NOW)  # every product page refused
+    assert first["products"] == 0 and len(meta["runs"]) == 1
+
+    chopper = {"handle": "portable-mini-food-chopper", **PRODUCTS["livowish.com/products/portable-mini-food-chopper.json"]}
+    again = mal.reread("kitchen", http=_Store({"livowish.com": [[chopper]]}))
+    assert again["ran"] and again["products"] == again["recorded"] == 1 and len(meta["runs"]) == 1  # no new search
+    with rh.connect() as conn:
+        assert conn.execute("SELECT observed_at FROM observations").fetchone()[0] == NOW.isoformat()  # the search's time
+    assert mal.reread("kitchen", http=_Store({"livowish.com": [[chopper]]}))["recorded"] == 0  # once only
+    assert rc.SnapshotStore("meta_ads").load("kitchen")["products"][0]["title"] == "Portable Mini Food Chopper"
+
+
+def test_a_store_answering_429_is_not_asked_again():
+    http = _Store({"shop.com": None})  # no open catalogue, product pages rate limited
+    reader = mal.ProductReader(http, pages=2)
+    assert reader.read("shop.com", "a") is None and reader.read("shop.com", "b") is None
+    assert http.urls == ["https://shop.com/products.json?limit=250", "https://shop.com/products/a.json"]
+    assert reader.limited == {"shop.com"}
+
+
+def test_the_catalogue_stops_at_a_short_page_or_a_refusal():
+    short = _Store({"a.com": [[{"handle": "x"}, {"handle": "y"}]]})
+    assert ssv.fetch_catalogue("a.com", short, pages=2) == (200, [{"handle": "x"}, {"handle": "y"}])
+    assert len(short.urls) == 1  # fewer than 250: there is no second page
+    assert ssv.fetch_catalogue("b.com", _Store({"b.com": 429}), pages=2) == (429, None)
+
+
 def test_paid_ads_are_kept_when_reading_a_store_breaks(meta, monkeypatch):
-    def broken(domain, handle, http):
+    def broken(domain, handle, http, **k):
         raise ValueError("odd store")
 
     monkeypatch.setattr(mal, "fetch_shopify_product", broken)

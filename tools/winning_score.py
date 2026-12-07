@@ -60,10 +60,11 @@ DEFAULTS: Dict[str, Any] = {
         # TikTok Shop's top list is read once a week (tools/tiktok_shop_tracker.py)
         "tiktok_stale_hours": 192,
         "tiktok_new_days": 60,       # launched this recently: a new product taking off
-        # a Meta discovery query comes round every ~8 days (tools/meta_ads_library.py)
-        "meta_stale_hours": 216,
-        # TikTok/Instagram hashtags are read every 72 hours (tools/hashtag_tracker.py)
-        "social_stale_hours": 168,
+        # Meta discovery runs weekly, half of a category's queries a run: a query comes round
+        # every 14 days (tools/meta_ads_library.py)
+        "meta_stale_hours": 360,
+        # TikTok/Instagram hashtags are read weekly (tools/hashtag_tracker.py)
+        "social_stale_hours": 192,
         "social_full_views": 1000000,   # plays of the most viewed post for full points (log scale from 10k)
         "social_fresh_days": 30,
     },
