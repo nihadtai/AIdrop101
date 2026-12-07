@@ -17,11 +17,11 @@ from __future__ import annotations
 
 import logging
 import statistics
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from tools import apify_adapter, economics_config, radar_common
 from tools.cargo_3pl import calculate_1688_yunexpress_landed_cost
-from tools.scoring_data import _cache_get, _cache_put, _fresh
+from tools.scoring_data import _cache_get, _cache_get_many, _cache_put, _fresh
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,17 @@ def _candidate(match: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "booked": int(_number(match.get("bookedCount")) or 0),
         "title": str(match.get("title") or match.get("titleCn") or ""),
         "url": match.get("detailUrl") or f"https://detail.1688.com/offer/{offer}.html",
+    }
+
+
+def cached_searches(image_urls: List[str], cfg: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """``{image_url: {"fetched_at", "candidates"}}`` for the images with a fresh cached search (one read)."""
+    urls = [u for u in dict.fromkeys(image_urls) if u and u.startswith("http")]
+    hits = _cache_get_many("cj_cache", [f"1688:{u}" for u in urls])
+    ttl = float(cfg.get("ttl_hours", 168))
+    return {
+        u: {"fetched_at": hit["fetched_at"], "candidates": hit["payload"]}
+        for u in urls if (hit := hits.get(f"1688:{u}")) and _fresh(hit["fetched_at"], ttl)
     }
 
 

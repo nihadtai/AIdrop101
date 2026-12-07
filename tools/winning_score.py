@@ -362,10 +362,14 @@ def _tiktok_velocity(items: List[List[Dict[str, Any]]], now: datetime, cfg: Dict
         facts.append(f"{len(series)} satıcı")
     if repeated:
         facts.append(f"{len(weeks)} həftə siyahıda")
+    from tools.tiktok_shop_tracker import product_url  # lazy: the tracker imports the Apify client
+
+    # rebuilt here so rows saved with the actor's link (it opens the TikTok home page) link the product too
+    url = product_url(latest["item_key"], latest.get("title") or "") if latest.get("item_key") else latest.get("url") or ""
     return {
         "score": sum(parts.values()), "parts": parts, "partial": False, "latest_at": latest["_at"],
         "stale_hours": float(cfg["tiktok_stale_hours"]),
-        "evidence": _ev("tiktok_shop", ", ".join(facts), latest.get("url") or "", latest.get("observed_at") or ""),
+        "evidence": _ev("tiktok_shop", ", ".join(facts), url, latest.get("observed_at") or ""),
     }
 
 
@@ -919,14 +923,17 @@ def _search_image(observations: List[Dict[str, Any]]) -> str:
 
 def _search_1688(images: Dict[str, str], cfg: Dict[str, Any], fetch: bool) -> Dict[str, Optional[Dict[str, Any]]]:
     """1688 image search per cluster (``{cluster_id: image}``); paid runs of one call run side by side."""
-    urls = list(dict.fromkeys(images.values()))
+    found: Dict[str, Optional[Dict[str, Any]]] = dict(source_1688.cached_searches(list(images.values()), cfg))
+    urls = [url for url in dict.fromkeys(images.values()) if url not in found]
     workers = max(1, min(len(urls), int(cfg.get("parallel_runs", 3)))) if fetch else 1
-    if workers == 1:
-        found = {url: source_1688.search_by_image(url, cfg, fetch=fetch) for url in urls}
+    if not fetch or not cfg.get("enabled", True):
+        found.update({url: None for url in urls})  # nothing cached, nothing to buy
+    elif workers == 1:
+        found.update({url: source_1688.search_by_image(url, cfg, fetch=fetch) for url in urls})
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {url: pool.submit(source_1688.search_by_image, url, cfg, fetch=fetch) for url in urls}
-            found = {url: future.result() for url, future in futures.items()}
+            found.update({url: future.result() for url, future in futures.items()})
     return {cid: found[url] for cid, url in images.items()}
 
 

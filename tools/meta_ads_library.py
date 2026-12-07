@@ -397,12 +397,14 @@ def summarise_ads(rows: List[Dict[str, Any]], now: datetime, cfg: Dict[str, Any]
 
 
 def _cached_checks(keywords: List[str], cfg: Dict[str, Any], now: datetime) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
-    from tools.scoring_data import _cache_get  # lazy: scoring_data imports the clustering code
+    from tools.scoring_data import _cache_get_many  # lazy: scoring_data imports the clustering code
 
     result: Dict[str, Dict[str, Any]] = {}
     missing: List[str] = []
-    for kw in dict.fromkeys(k.strip().lower() for k in keywords if k and k.strip()):
-        hit = _cache_get("ads_cache", _check_key(kw, cfg))
+    wanted = list(dict.fromkeys(k.strip().lower() for k in keywords if k and k.strip()))
+    hits = _cache_get_many("ads_cache", [_check_key(kw, cfg) for kw in wanted])
+    for kw in wanted:
+        hit = hits.get(_check_key(kw, cfg))
         age = _age_days(hit["fetched_at"], now) if hit else None
         if age is not None and age * 24 <= float(cfg["ttl_hours"]):
             result[kw] = {**hit["payload"], "fetched_at": hit["fetched_at"],

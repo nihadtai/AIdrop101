@@ -112,6 +112,15 @@ def jpeg_image(url: str) -> str:
     return _WEBP_TEMPLATE.sub(r"-jpeg\1.jpeg", url or "")
 
 
+def product_url(product_id: str, title: str = "") -> str:
+    """
+    The product page in TikTok's own link format (``www.tiktok.com/shop/pdp/<slug>/<id>``). The
+    actor's ``shop.tiktok.com/us/pdp/<id>`` sends a browser to the TikTok home page instead.
+    """
+    slug = "-".join(re.findall(r"[a-z0-9]+", (title or "").lower())[:12]) or "product"
+    return f"https://www.tiktok.com/shop/pdp/{slug}/{product_id}"
+
+
 def normalise_row(row: Dict[str, Any], category: str, observed_at: str) -> Optional[Dict[str, Any]]:
     """One actor row -> one observation; ``None`` for notices and rows without an id or title."""
     if not isinstance(row, dict) or row.get("type", "product") != "product":
@@ -132,7 +141,7 @@ def normalise_row(row: Dict[str, Any], category: str, observed_at: str) -> Optio
         "reviews": _int(row.get("ratingCount")), "rating": _num(row.get("rating")),
         "pct_change": _int(row.get("revenueGrowthPercent")),
         "title": title, "image": jpeg_image(str(row.get("imageUrl") or "")) or None,
-        "url": str(row.get("url") or "") or f"https://shop.tiktok.com/us/pdp/{product_id}",
+        "url": product_url(product_id, title),
         "sold": _int(row.get("unitsSold")),
         "posted_at": f"{launch}T00:00:00+00:00" if re.fullmatch(r"\d{4}-\d{2}-\d{2}", launch) else None,
     }

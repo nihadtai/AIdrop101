@@ -704,3 +704,44 @@ def test_enrichment_runs_once_per_day_per_category(radar_dir, monkeypatch):
 def test_sourcing_query_survives_fullwidth_punctuation():
     title = "Bearwind Electric Hand Warmers Rechargeable 2 Pack，Floral Art Design Magnetic Hand Warmers，Safe＆Fast Heating"
     assert sd.sourcing_query(title) == "hand warmers rechargeable"
+
+
+# ── cache reads and the users already shown a product ─────────────────────────
+
+def test_cache_is_read_in_one_go_and_1688_buys_only_what_is_not_cached(radar_dir, monkeypatch):
+    fresh, old = "2026-12-04T10:00:00+00:00", "2026-11-01T10:00:00+00:00"
+    sd._cache_put("cj_cache", "1688:https://img/a.jpg", [{"offer_id": "1"}], fresh)
+    sd._cache_put("cj_cache", "1688:https://img/b.jpg", [], old)  # expired
+    keys = [f"k{i}" for i in range(1200)]  # more than one IN (...) chunk
+    for k in keys[::400]:
+        sd._cache_put("trend_cache", k, [1.0], fresh)
+    assert set(sd._cache_get_many("trend_cache", keys + ["k0"])) == {"k0", "k400", "k800"}
+    assert sd._cache_get("trend_cache", "k1") is None
+
+    monkeypatch.setattr(sd, "_fresh", lambda at, hours: at == fresh)
+    monkeypatch.setattr(s1688, "_fresh", lambda at, hours: at == fresh)
+    bought = []
+    monkeypatch.setattr(s1688, "search_by_image", lambda url, cfg, fetch: bought.append(url) or {"candidates": []})
+    images = {"c1": "https://img/a.jpg", "c2": "https://img/b.jpg", "c3": "https://img/a.jpg", "c4": ""}
+    out = ws._search_1688(images, {"parallel_runs": 3}, fetch=False)
+    assert out["c1"]["candidates"] == [{"offer_id": "1"}] and out["c3"] == out["c1"]
+    assert out["c2"] is None and out["c4"] is None and bought == []  # cache only: nothing bought
+    ws._search_1688(images, {"parallel_runs": 3}, fetch=True)
+    assert sorted(bought) == ["", "https://img/b.jpg"]  # the cached photo is not searched again
+
+
+def test_users_shown_counts_distinct_users_with_a_matching_product(monkeypatch):
+    import sqlite3
+
+    import tools.discovery_pool as dp
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE user_product_history (user_id TEXT, english_name TEXT)")
+    conn.executemany("INSERT INTO user_product_history VALUES (?, ?)", [
+        ("u1", "Electric Oil Dispenser Bottle"), ("u2", "Automatic Oil Dispenser Bottle, 500ml"),
+        ("u1", "Oil Dispenser Bottle"), ("u3", "Silicone Garlic Peeler"),
+    ])
+    monkeypatch.setattr(dp, "_get_conn", lambda: conn)
+    counts = sd.count_users_shown(["Electric Oil Dispenser Bottle for Kitchen", "Christmas Tree Skirt"])
+    assert counts == {"Electric Oil Dispenser Bottle for Kitchen": 2, "Christmas Tree Skirt": 0}

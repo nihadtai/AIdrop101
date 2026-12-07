@@ -62,6 +62,11 @@ function SourceBadges({ badges }: { badges: any[] }) {
   );
 }
 
+// The "Meta" badge of the ad check already opens the Ad Library search: no second link to it.
+function hasAdLibraryBadge(p: any): boolean {
+  return (p.source_badges || []).some((b: any) => b.source === "meta_ads" && /^https?:\/\//i.test(b.url || ""));
+}
+
 // Winning score, pillars, margin and evidence links of a radar product (values come from the backend).
 function ProductScore({ product: p }: { product: any }) {
   if (p.winning_score == null || !p.pillars) {
@@ -235,7 +240,7 @@ export function ProductGate({ pending, fallbackMessage, busy, error, submit }: G
 
                 <ProductScore product={p} />
 
-                {(p.tiktok_search_url || p.meta_ads_url) && (
+                {(p.tiktok_search_url || (p.meta_ads_url && !hasAdLibraryBadge(p))) && (
                   <div className="mt-3 flex flex-wrap gap-3 text-[11.5px]">
                     {p.tiktok_search_url && (
                       <a
@@ -247,7 +252,7 @@ export function ProductGate({ pending, fallbackMessage, busy, error, submit }: G
                         TikTok <ExternalLink size={11} />
                       </a>
                     )}
-                    {p.meta_ads_url && (
+                    {p.meta_ads_url && !hasAdLibraryBadge(p) && (
                       <a
                         href={p.meta_ads_url}
                         target="_blank"

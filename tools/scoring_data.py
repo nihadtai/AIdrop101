@@ -48,11 +48,25 @@ def _fresh(fetched_at: Optional[str], hours: float) -> bool:
 
 
 def _cache_get(table: str, key: str) -> Optional[Dict[str, Any]]:
+    return _cache_get_many(table, [key]).get(key)
+
+
+def _cache_get_many(table: str, keys: List[str]) -> Dict[str, Dict[str, Any]]:
+    """``{key: {"fetched_at", "payload"}}`` for the keys in the cache, read over one connection."""
+    keys = list(dict.fromkeys(keys))
+    found: Dict[str, Dict[str, Any]] = {}
+    if not keys:
+        return found
     with radar_history.connect() as conn:
-        row = conn.execute(f"SELECT fetched_at, payload FROM {table} WHERE cache_key = ?", (key,)).fetchone()
-    if row is None:
-        return None
-    return {"fetched_at": row["fetched_at"], "payload": json.loads(row["payload"])}
+        for start in range(0, len(keys), 500):  # SQLite caps the number of bound parameters
+            chunk = keys[start:start + 500]
+            rows = conn.execute(
+                f"SELECT cache_key, fetched_at, payload FROM {table} WHERE cache_key IN ({','.join('?' * len(chunk))})",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                found[row["cache_key"]] = {"fetched_at": row["fetched_at"], "payload": json.loads(row["payload"])}
+    return found
 
 
 def _cache_put(table: str, key: str, payload: Any, fetched_at: str) -> None:
@@ -160,8 +174,10 @@ def _cached_trends(keywords: List[str], cfg: Dict[str, Any]) -> tuple:
     ttl = float(cfg.get("ttl_hours", 72))
     result: Dict[str, Dict[str, Any]] = {}
     missing: List[str] = []
-    for kw in dict.fromkeys(k for k in keywords if k):
-        hit = _cache_get("trend_cache", f"{geo}:{kw}")
+    wanted = list(dict.fromkeys(k for k in keywords if k))
+    hits = _cache_get_many("trend_cache", [f"{geo}:{kw}" for kw in wanted])
+    for kw in wanted:
+        hit = hits.get(f"{geo}:{kw}")
         if hit and _fresh(hit["fetched_at"], ttl):
             if hit["payload"]:  # an empty series is a cached "no data"
                 result[kw] = {"series": hit["payload"], "fetched_at": hit["fetched_at"], "url": _trends_url(kw, geo)}
@@ -262,8 +278,14 @@ def count_users_shown(titles: List[str]) -> Dict[str, int]:
         logger.debug(f"User history not readable: {e}")
         return {}
     shown = [(r["user_id"], core_title(r["english_name"])) for r in rows]
+    # a match needs shared words, so only history entries sharing a word with the title are compared
+    by_token: Dict[str, List[int]] = defaultdict(list)
+    for i, (_, other) in enumerate(shown):
+        for t in radar_common.title_tokens(other):
+            by_token[t].append(i)
     result: Dict[str, int] = {}
     for title in titles:
         core = core_title(title)
-        result[title] = len({user for user, other in shown if match_score(core, other) > 0})
+        near = {i for t in radar_common.title_tokens(core) for i in by_token.get(t, ())}
+        result[title] = len({shown[i][0] for i in near if match_score(core, shown[i][1]) > 0})
     return result

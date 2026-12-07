@@ -58,7 +58,15 @@ def test_a_row_becomes_a_weekly_sales_observation():
     assert obs["price"] == 23.28  # the average price paid in the week, not the dearest variant's
     assert obs["posted_at"] == "2026-11-28T00:00:00+00:00" and obs["origin"] == "Swift Birch" and obs["available"] == 1
     assert "crop-jpeg:800:800.jpeg?" in obs["image"] and "webp" not in obs["image"]
+    # TikTok's own link format: the actor's shop.tiktok.com/us/pdp/<id> opens the TikTok home page
+    assert obs["url"].startswith("https://www.tiktok.com/shop/pdp/") and obs["url"].endswith("/1732899237776757142")
     assert tts.normalise_row(rows[-1], "pet", AT) is None  # the run summary notice
+
+
+def test_product_url_has_a_slug_of_the_title():
+    assert tts.product_url("1729", "Dog Toy Flying Saucer Ball, 2-Pack!") == (
+        "https://www.tiktok.com/shop/pdp/dog-toy-flying-saucer-ball-2-pack/1729")
+    assert tts.product_url("1729") == "https://www.tiktok.com/shop/pdp/product/1729"
 
 
 @pytest.mark.parametrize("title, shop, expected", [
@@ -125,6 +133,8 @@ def test_a_weekly_best_seller_scores_high_from_one_reading():
     assert v.available and not v.partial and not v.stale
     assert v.score >= 85  # 10k+ sold, +660 %, #1, launched 8 days before
     assert "7 gündə 15,441 satış" in v.evidence[0]["value"] and "gəlir +660%" in v.evidence[0]["value"]
+    # a row saved with the actor's link still links the product page
+    assert v.evidence[0]["url"] == "https://www.tiktok.com/shop/pdp/dog-toy-flying-saucer-ball/1732899237776757142"
 
     slow = ws.velocity_pillar([_tiktok_obs(sold=300, pct=-40, rank=24, launched="2024-01-01")], {}, False, CFG["velocity"], NOW)
     assert slow.score < 15
