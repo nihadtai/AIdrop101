@@ -44,6 +44,7 @@ data/radar/scheduler_state.json
 data/radar/brand_blocklist.json
 data/radar/discovered_stores.json
 data/radar/meta_ads/
+data/radar/meta_ad_links/
 data/radar/tiktok_shop/
 data/radar/tiktok_hashtag/
 data/radar/instagram_hashtag/
