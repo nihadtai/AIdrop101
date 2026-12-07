@@ -1,4 +1,5 @@
-"""Shared test guards: no test may reach Gemini through the dropship-fit screen or the 1688 listing check."""
+"""Shared test guards: no test may reach Gemini through the dropship-fit screen or the 1688 listing
+check, nor write into the real product catalogue (the radar trackers feed it)."""
 
 from __future__ import annotations
 
@@ -28,3 +29,16 @@ def no_screen_llm(monkeypatch):
 
     monkeypatch.setattr(s1688, "_default_llm", refuse)
     monkeypatch.setattr(s1688, "can_verify", lambda cfg: False)
+
+
+@pytest.fixture(autouse=True)
+def catalog_dir(tmp_path, monkeypatch):
+    """Every test gets its own catalogue database: the radar trackers write into it as they scan."""
+    import tools.catalog.db as catalog_db
+
+    path = tmp_path / "catalog"
+    monkeypatch.setattr(catalog_db, "CATALOG_DIR", path)
+    # the paid catalogue sources (api.sh, Keepa) stay off: a test sets its own key and fake web
+    monkeypatch.delenv("APISH_API_KEY", raising=False)
+    monkeypatch.delenv("KEEPA_API_KEY", raising=False)
+    return path

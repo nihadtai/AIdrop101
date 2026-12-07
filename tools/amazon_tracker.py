@@ -45,6 +45,7 @@ from bs4 import BeautifulSoup
 from datetime import datetime, timedelta, timezone
 
 from tools import amazon_movers, radar_common, radar_history
+from tools.catalog import feed as catalog_feed
 from tools.radar_common import (
     PoliteSession,
     RadarSignal,
@@ -590,6 +591,7 @@ def run_scan(categories: Optional[List[str]] = None, top_n: int = 20) -> Dict[st
                 snapshots.save(key, {"fetched_at": observed_at, "items": new_snap_items})
             # a cached Movers list keeps its fetched_at, so it is not recorded twice
             radar_history.record_amazon_list(cat, list_type, res["items"], observed_at)
+            catalog_feed.record_amazon_list(cat, list_type, res["items"], observed_at)
 
     min_score = int(cfg.get("min_score", 40))
     ranked = sorted(

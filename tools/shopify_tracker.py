@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from tools import radar_history, shopify_store_validator
+from tools.catalog import feed as catalog_feed
 from tools.radar_common import (
     PoliteSession,
     RadarSignal,
@@ -270,6 +271,7 @@ def run_scan(stores: Optional[List[str]] = None, category: Optional[str] = None,
     else:
         selected_stores = list(cfg["stores"]) + [d for d in discovered if d not in cfg["stores"]]
 
+    dropship = {shopify_store_validator.normalise_domain(d) for d in cfg["dropship_stores"]}
     started = utc_now_iso()
     http = PoliteSession(
         min_delay_s=float(cfg["per_host_delay_s"]),
@@ -340,6 +342,11 @@ def run_scan(stores: Optional[List[str]] = None, category: Optional[str] = None,
         radar_history.record_shopify_scan(
             domain, cat, res["products"], prev_products, prev_exists,
             rank_map, signal_ids, exclude, observed_at,
+        )
+        # the whole catalogue goes to the product catalogue too; ranks only when the order was read
+        catalog_feed.record_shopify_store(
+            domain, cat, res["products"], rank_map if res.get("best_selling_status") == 200 else None,
+            observed_at, dropship=shopify_store_validator.normalise_domain(domain) in dropship,
         )
 
     _apply_cross_store(all_signals)

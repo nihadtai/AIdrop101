@@ -36,6 +36,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from tools import apify_adapter, radar_common, radar_history
+from tools.catalog import feed as catalog_feed
 
 logger = logging.getLogger(__name__)
 
@@ -240,6 +241,7 @@ def run(
         except Exception as err:
             logger.warning(f"TikTok Shop observations not recorded: {err}")
             recorded = 0
+        catalog_feed.record_tiktok_shop(observations, now_iso)  # internal rows (public = 0); never raises
         state.update({
             "fetched_at": now_iso, "last_attempt_at": now_iso, "last_error": None,
             "rows": len(rows), "products": per_category, "unmatched": unmatched, "notices": notices,

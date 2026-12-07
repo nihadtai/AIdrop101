@@ -1,0 +1,70 @@
+{
+  "_comment": "Product catalogue (data/catalog/catalog.db, tools/catalog). Every value overrides the default in tools/catalog/settings.py. Amazon and TikTok Shop rows are internal signals (public = 0) and never leave the server.",
+  "feed": {
+    "_comment": "The radar's Shopify, Amazon and TikTok Shop scans also write what they read into the catalogue (tools/catalog/feed.py): no store or list is read twice.",
+    "enabled": true
+  },
+  "shopify": {
+    "_comment": "Public /products.json of Shopify stores that are not radar stores (tools/catalog/shopify_crawler.py). A store is read again every recrawl_days_active days when it is a dropship store or added products, else every recrawl_days_quiet days; after dead_after_failures failures in a row only every dead_recheck_days. A 429 leaves the store alone until the next day. Shopify limits a client address across all its stores (the radar scans from the same address): global_delay_s keeps the crawler near one request a second, and stop_after_rate_limits 429s in a row end the run.",
+    "enabled": true,
+    "workers": 4,
+    "per_host_delay_s": 1.5,
+    "global_delay_s": 1.0,
+    "stop_after_rate_limits": 5,
+    "max_pages_per_store": 8,
+    "min_products": 10,
+    "max_stores_per_run": 300,
+    "new_share": 0.5,
+    "recrawl_days_active": 3,
+    "recrawl_days_quiet": 14,
+    "preferred_currencies": ["USD"]
+  },
+  "discovery": {
+    "_comment": "New Shopify stores from the Tranco top-1M list: a domain whose address (or www.) resolves into Shopify's storefront network is added as a 'new' store; the crawler's first visit decides. domains_per_run domains of the list a run, once every run_every_hours; the position is kept in source_state.",
+    "enabled": true,
+    "domains_per_run": 50000,
+    "dns_workers": 64,
+    "run_every_hours": 24
+  },
+  "tiktok": {
+    "_comment": "TikTok Shop through api.sh (APISH_API_KEY; tools/catalog/tiktok_api.py): 1 credit a call, ~25 products a keyword search, ~20 best sellers a store. calls_per_month is spread over the month's days; the free plan gives 1,000 credits a month. After a pay-as-you-go top-up ($15 = 7,500 credits, they do not expire) raise calls_per_month (e.g. 8000) and lower keyword_refresh_days to 7. Keywords: config/tiktok_shop_keywords.json. Rows are internal signals (public = 0).",
+    "enabled": true,
+    "calls_per_month": 900,
+    "max_calls_per_run": 40,
+    "keep_credits": 50,
+    "run_every_hours": 6,
+    "shop_share": 0.3,
+    "keyword_refresh_days": 14,
+    "shop_refresh_days": 7,
+    "shop_min_sold": 5000
+  },
+  "keepa": {
+    "_comment": "Amazon through Keepa (KEEPA_API_KEY; tools/catalog/keepa_amazon.py): off while the key is empty. Every worker turn spends the tokens that refilled since the last: Best Sellers lists of the root categories below and their largest sub-categories (~50 tokens a list, each list every list_refresh_days), then the details of the listed ASINs (1-2 tokens each, each every product_refresh_days). categories: Amazon US browse node ids per radar category.",
+    "enabled": true,
+    "categories": {
+      "home": [1055398, 228013, 2972638011],
+      "kitchen": [284507],
+      "beauty": [3760911],
+      "electronics": [172282, 2335752011],
+      "fitness": [3375251],
+      "pet": [2619533011],
+      "kids": [165793011, 165796011],
+      "automotive": [15684181],
+      "fashion": [7141123011]
+    },
+    "sub_categories": true,
+    "children_per_root": 15,
+    "top_per_list": 500,
+    "list_refresh_days": 7,
+    "product_refresh_days": 7,
+    "rating": true
+  },
+  "maintenance": {
+    "deactivate_after_days": 60,
+    "delete_after_days": 180
+  },
+  "worker": {
+    "interval_s": 600,
+    "alert_after_failures": 3
+  }
+}

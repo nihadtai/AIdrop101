@@ -51,6 +51,8 @@ data/radar/instagram_hashtag/
 data/radar/worker_health.json
 data/radar/*.lock
 data/radar/*.tmp
+# Product catalogue (tools/catalog): the database, its lock and downloaded store lists
+data/catalog/
 data/backup/
 data/cj_token.json
 data/llm_usage.jsonl

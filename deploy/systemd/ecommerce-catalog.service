@@ -1,0 +1,26 @@
+# Product catalogue worker: new Shopify stores from the Tranco list, the store crawler and the daily
+# maintenance (tools/catalog/worker.py). Install: see deploy/README_VPS.md
+[Unit]
+Description=E-commerce agent product catalogue worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ecommerce
+Group=ecommerce
+WorkingDirectory=/opt/ecommerce-agent
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=UTC
+ExecStart=/opt/ecommerce-agent/.venv/bin/python -m tools.catalog.worker --loop
+Restart=always
+RestartSec=60
+# the panel and the radar come first when the CPU is busy
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

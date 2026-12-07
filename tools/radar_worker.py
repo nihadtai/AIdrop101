@@ -107,13 +107,12 @@ def _unlock(handle) -> None:
 
 
 @contextlib.contextmanager
-def cycle_lock() -> Iterator[bool]:
-    """``True`` when this caller now holds the radar lock, ``False`` when another one does.
+def file_lock(path: Path) -> Iterator[bool]:
+    """``True`` when this caller now holds the lock file ``path``, ``False`` when another one does.
 
     The lock belongs to an open file, so it is released when the process dies, and two callers
     in one process (the webapp loop and a manual scan) exclude each other as well.
     """
-    path = lock_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = open(path, "a+")
     locked = _try_lock(handle)
@@ -123,6 +122,13 @@ def cycle_lock() -> Iterator[bool]:
         if locked:
             _unlock(handle)
         handle.close()
+
+
+@contextlib.contextmanager
+def cycle_lock() -> Iterator[bool]:
+    """The radar's lock (``file_lock`` of ``radar_cycle.lock``)."""
+    with file_lock(lock_path()) as locked:
+        yield locked
 
 
 # ──────────────────────────── QUEUE ──────────────────────────────────────────

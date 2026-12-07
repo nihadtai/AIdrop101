@@ -52,6 +52,13 @@ MIN_TITLE_WORDS = 4.0
 ACTIVE_DAYS = 30
 SUPPLIER_VENDORS = ("cj", "cjdropshipping", "aliexpress", "zendrop", "dsers", "spocket", "autods", "syncee", "doba")
 _TRADEMARK = re.compile("[®™]")
+# classify_catalogue: a multi-brand retailer (many vendors, none with half the products) or a
+# catalogue this big is no dropship store, unless the products carry a supplier's marks
+MULTI_BRAND_VENDORS = 10
+MAX_DROPSHIP_PRODUCTS = 2000
+MIN_SUPPLIER_EVIDENCE = 0.1
+_ALIEXPRESS_SKU = re.compile(r"(?<!\d)\d{1,9}:\d{3,}")  # AliExpress property ids, as DSers imports them
+_SHIPS_FROM = re.compile(r"\bship(?:s|ping)?\s*from\b", re.IGNORECASE)
 
 DEFAULTS: Dict[str, Any] = {
     "enabled": True,
@@ -151,6 +158,40 @@ def check_store(domain: str, http: PoliteSession, now: Optional[datetime] = None
         out["best_selling_status"] = f"error: {type(err).__name__}"
         out["checks"]["best_selling"] = False
 
+    measured = classify_catalogue(products, domain, now)
+    out["checks"].update(measured.pop("checks"))
+    out.update(measured)
+    out["verdict"] = "ok" if all(out["checks"].values()) else "fail"
+    return out
+
+
+def _supplier_marks(product: Dict[str, Any]) -> bool:
+    """A supplier app's vendor name, AliExpress variant ids in a SKU, or a "Ships From" option."""
+    vendor = str(product.get("vendor") or "").strip().lower()
+    if any(s in vendor for s in SUPPLIER_VENDORS):
+        return True
+    if any(_ALIEXPRESS_SKU.search(str(v.get("sku") or "")) for v in product.get("variants") or [] if isinstance(v, dict)):
+        return True
+    return any(_SHIPS_FROM.search(str(o.get("name") or "")) for o in product.get("options") or [] if isinstance(o, dict))
+
+
+def classify_catalogue(
+    products: List[Dict[str, Any]], domain: str, now: Optional[datetime] = None, *, total: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    What a store's raw ``products.json`` products tell without another request: the ``active``,
+    ``price`` and ``generic`` checks and their measurements, and ``kind``:
+
+    * ``dropship`` - all three checks pass on at least ``MIN_PRODUCTS`` products, the catalogue
+      (``total``, the store's own count, else the products read) has at most
+      ``MAX_DROPSHIP_PRODUCTS``, and it is no multi-brand retailer (``MULTI_BRAND_VENDORS`` vendors
+      or more, none with half the products) unless ``MIN_SUPPLIER_EVIDENCE`` of the products carry a
+      supplier's marks (``dropship_evidence``);
+    * ``brand`` - the titles carry the store's own name or a trademark (``generic`` fails);
+    * ``unknown`` - the rest (retailers, inactive stores, other price ranges).
+    """
+    now = now or datetime.now(timezone.utc)
+    out: Dict[str, Any] = {"checks": {}}
     cutoff = now - timedelta(days=ACTIVE_DAYS)
     recent = 0
     for p in products:
@@ -182,7 +223,22 @@ def check_store(domain: str, http: PoliteSession, now: Optional[datetime] = None
     ) if vendors else 0.0
     out["sample_titles"] = titles[:3]
     out["all_titles"] = titles
-    out["verdict"] = "ok" if all(out["checks"].values()) else "fail"
+
+    out["dropship_evidence"] = round(sum(1 for p in products if _supplier_marks(p)) / len(products), 2) \
+        if products else 0.0
+    top = _most_common(vendors, 1)
+    out["vendors"] = len({v for v in vendors if v})
+    out["multi_brand"] = out["vendors"] >= MULTI_BRAND_VENDORS and (top[0][1] if top else 0) < 0.5 * len(products)
+    size = total if isinstance(total, int) and total >= 0 else len(products)
+    if (
+        len(products) >= MIN_PRODUCTS and all(out["checks"].values()) and size <= MAX_DROPSHIP_PRODUCTS
+        and (not out["multi_brand"] or out["dropship_evidence"] >= MIN_SUPPLIER_EVIDENCE)
+    ):
+        out["kind"] = "dropship"
+    elif titles and not out["checks"]["generic"]:
+        out["kind"] = "brand"
+    else:
+        out["kind"] = "unknown"
     return out
 
 

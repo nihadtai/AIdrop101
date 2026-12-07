@@ -1,0 +1,73 @@
+{
+  "_comment": "TikTok Shop search keywords of the product catalogue (tools/catalog/tiktok_api.py), per radar category: plain shopper phrases after TikTok Shop's sub-categories, and product nouns (TikTok's own category names, such as 'Dog & Cat Grooming', find nothing). Each keyword is one api.sh call (~25 products) and is searched again every tiktok.keyword_refresh_days days, so its products' units sold turn into a sales speed; a keyword that finds nothing twice is dropped. Add keywords freely: they are read in turns, one category after another.",
+  "electronics": [
+    "phone accessories", "earphones", "wearable devices", "camera accessories", "gaming accessories",
+    "tablet accessories", "computer accessories",
+    "wireless earbuds", "bluetooth speaker", "phone case", "magnetic power bank", "fast phone charger",
+    "smart watch", "ring light", "mini projector", "gaming controller", "wireless keyboard", "usb c hub",
+    "phone tripod", "led strip lights", "webcam", "portable monitor", "wireless charging station",
+    "noise cancelling headphones", "selfie stick", "screen protector", "smart ring"
+  ],
+  "home": [
+    "home cleaning supplies", "bathroom accessories", "home organizers", "home decor", "party supplies",
+    "laundry accessories", "lighting", "bedding", "household textiles", "home appliances", "smart home",
+    "home security", "garden supplies", "garden tools", "tool organizer", "hand tools", "power tools",
+    "measuring tools",
+    "humidifier", "essential oil diffuser", "cordless vacuum", "closet organizer", "scented candle",
+    "throw blanket", "shower head", "cleaning brush", "wall decor", "night light", "air purifier",
+    "spin mop", "bed sheets", "motion sensor light", "cordless drill", "security camera"
+  ],
+  "beauty": [
+    "foot care", "eye care", "personal care appliances", "makeup", "skincare", "hair styling", "oral care",
+    "body care", "fragrance", "mens grooming", "wigs", "hair accessories",
+    "face serum", "hair dryer brush", "gua sha", "lip gloss", "eyelash extensions", "press on nails",
+    "electric toothbrush", "facial cleansing brush", "hair straightener", "body scrub", "sunscreen",
+    "teeth whitening", "scalp massager", "led face mask", "hair growth oil", "curling iron"
+  ],
+  "fashion": [
+    "womens dresses", "womens tops", "womens pants", "womens loungewear", "womens underwear", "mens shirts",
+    "mens pants", "mens socks", "womens shoes", "mens shoes", "shoe accessories", "eyewear",
+    "fashion jewelry", "fashion watches", "clothing accessories", "womens bags", "mens bags", "travel bags",
+    "bag accessories",
+    "crossbody bag", "sunglasses", "shapewear", "leggings", "hoodie", "necklace", "earrings", "belt bag"
+  ],
+  "kitchen": [
+    "drinkware", "kitchen gadgets", "bakeware", "kitchen knives", "cookware", "wine accessories",
+    "tableware", "barbecue tools", "coffee accessories", "kitchen appliances", "kitchen faucet",
+    "air fryer accessories", "vegetable chopper", "portable blender", "tumbler", "water bottle",
+    "coffee grinder", "milk frother", "knife sharpener", "food storage containers", "spice rack",
+    "silicone baking mat", "electric kettle", "can opener", "lunch box"
+  ],
+  "fitness": [
+    "fitness equipment", "sportswear", "sports accessories", "ball sports", "swimwear",
+    "resistance bands", "massage gun", "yoga mat", "adjustable dumbbells", "jump rope", "ab roller",
+    "foam roller", "posture corrector", "gym bag", "knee brace", "pilates", "walking pad", "ankle weights",
+    "grip strength trainer", "workout gloves"
+  ],
+  "kids": [
+    "novelty toys", "stuffed animals", "puzzles", "outdoor toys", "educational toys", "diy kit",
+    "remote control toys", "baby care", "baby toys", "baby safety", "baby travel gear", "baby feeding",
+    "maternity", "boys clothes", "girls clothes", "kids accessories",
+    "fidget toys", "plush toy", "building blocks", "rc car", "baby monitor", "sensory toys",
+    "kids drawing tablet", "bath toys", "baby carrier", "magnetic tiles"
+  ],
+  "pet": [
+    "pet grooming", "cat litter", "pet accessories", "aquarium supplies", "pet health", "small animal supplies",
+    "dog clothes", "pet furniture", "bird supplies", "reptile supplies",
+    "dog harness", "cat toy", "pet hair remover", "dog bed", "cat tree", "pet water fountain", "dog leash",
+    "slow feeder bowl", "pet grooming brush", "dog chew toy", "cat litter box", "pet camera"
+  ],
+  "automotive": [
+    "car interior accessories", "car wash", "car repair tools", "car electronics", "car lights",
+    "car exterior accessories", "motorcycle accessories",
+    "car phone holder", "car vacuum", "dash cam", "car seat cover", "car organizer", "tire inflator",
+    "car air freshener", "jump starter", "car cleaning gel", "steering wheel cover", "car trash can",
+    "backseat organizer"
+  ],
+  "outdoor": [
+    "camping gear", "water sports", "outdoor recreation", "winter sports", "lawn games",
+    "camping lantern", "portable fan", "flashlight", "tent", "hammock", "hydration backpack",
+    "solar power bank", "camping chair", "cooler bag", "headlamp", "travel pillow", "packing cubes",
+    "fishing lure", "bike light", "neck fan"
+  ]
+}
