@@ -41,6 +41,7 @@ from tools import (
     brand_blocklist, economics_config, meta_ads_library, radar_common, radar_history, scoring_data,
     shopify_store_validator, source_1688,
 )
+from tools.cargo_3pl import calculate_1688_yunexpress_landed_cost
 from tools.product_clusters import CatalogIndex
 from tools.unit_economics import net_profit_at
 
@@ -72,9 +73,6 @@ DEFAULTS: Dict[str, Any] = {
         "actor": "apify~google-trends-scraper",
         "start_usd": 0.00005,
         "per_result_usd": 0.006,
-        "backup_actor": "unitbytes~google-trends-scraper",
-        "backup_start_usd": 0.00005,
-        "backup_per_result_usd": 0.00045,
         "geo": "US",
         "time_range": "today 3-m",
         "ttl_hours": 72,
@@ -686,16 +684,33 @@ def _market_price(retail: Optional[Dict[str, Any]]) -> tuple:
     return None, ""
 
 
+def retail_floor_usd(cfg: Dict[str, Any], country: str = "US") -> float:
+    """
+    The lowest retail price at which a 1688 product can still reach ``min_margin_multiple``: the
+    landed cost of a ¥1 product (China freight, 3PL fee, YunExpress line) times the multiple.
+    Below it no supplier can give a margin, so no 1688 search is bought for it. The fallback FX
+    rate is used (no network), 2 % lower to stay on the safe side of the live rate.
+    """
+    landed = calculate_1688_yunexpress_landed_cost(
+        1.0, fx_cny_per_usd=economics_config.fx_fallback(), target_country=country
+    )["cost_breakdown"]["total_landed_cost_usd"]
+    return round(float(cfg["min_margin_multiple"]) * float(landed) * 0.98, 2)
+
+
 def margin_pillar(
     retail: Optional[Dict[str, Any]],
     supplier: Optional[Dict[str, Any]],
     cfg: Dict[str, Any],
     fetched_at: str = "",
+    *,
+    min_retail: Optional[float] = None,
 ) -> PillarResult:
     """
     ``retail`` = {"price", "source", "url"}; ``supplier`` = a 1688 estimate
     (``source_1688.estimate_supplier``). A 1688 cost is always an estimate, never verified.
     Without a margin ``details["missing"]`` says what was missing: "retail" or "supplier".
+    ``min_retail`` (``retail_floor_usd``): without a supplier, a retail price below it is
+    rejected, since no supplier could give it a margin.
     """
     details: Dict[str, Any] = {
         "retail_price_usd": (retail or {}).get("price"),
@@ -710,7 +725,13 @@ def margin_pillar(
     )
     if not retail or not supplier:
         details["missing"] = "retail" if not retail else "supplier"
-        return PillarResult(reject_reason=too_expensive, details=details)
+        reject = too_expensive
+        if retail and min_retail and float(retail["price"]) < min_retail:
+            details["retail_floor_usd"] = min_retail
+            reject = reject or (
+                f"satış qiyməti marja üçün aşağıdır (${float(retail['price']):.2f} < ${min_retail:.2f})"
+            )
+        return PillarResult(reject_reason=reject, details=details)
 
     shipping = float(supplier["extras_usd"])  # China freight, 3PL fee, YunExpress line, duty
     price, cost = float(retail["price"]), float(supplier["cost"])
@@ -955,10 +976,11 @@ def evaluate_clusters(
     prices stay those of the US radar (Amazon.com, USD).
 
     The margin comes first: the only cost source is a paid 1688 image search of the product photo
-    (never for items without a retail price or above the price cap). Google Trends and the Meta
-    Ad Library check (when the ads pillar is enabled) are then fetched side by side, only for
-    clusters that have a margin (when the margin is required), so no money goes to candidates
-    that cannot be offered anyway.
+    (never for items without a retail price, above the price cap or below ``retail_floor_usd``).
+    Google Trends and the Meta Ad Library check (when the ads pillar is enabled) are then fetched
+    only for clusters that have a margin (when the margin is required), so no money goes to
+    candidates that cannot be offered anyway. ``select_candidates`` asks for the trend first and
+    for the ad check only where it can still lift the candidate over ``min_score``.
     ``unfetched`` lists the lookups that still have no answer and that a fetch could change.
     """
     cfg = load_scoring_config()
@@ -987,13 +1009,15 @@ def evaluate_clusters(
     dropship = shopify_store_validator.dropship_domains()  # configured + found in the Meta Ad Library
 
     # 1. margin: retail price, then the 1688 image search for the cost
+    floor = retail_floor_usd(margin_cfg, market)
     costs: Dict[str, Dict[str, Any]] = {}
     for c in clusters:
         cid, obs, query = c["cluster_id"], c["observations"], queries[c["cluster_id"]]
         retail = _retail_price(obs, query, catalog_prices, margin_cfg)
-        # paid, so never for items already outside the dropshipping price range
+        # paid, so never for items outside the dropshipping price range, nor priced too low for any margin
         too_expensive = retail is not None and (_market_price(retail)[0] or 0) > float(margin_cfg["max_amazon_price_usd"])
-        image = _search_image(obs) if retail and not too_expensive else ""
+        too_cheap = retail is not None and float(retail["price"]) < floor
+        image = _search_image(obs) if retail and not too_expensive and not too_cheap else ""
         costs[cid] = {
             "retail": retail, "supplier": None, "fetched_at": "",
             "image_1688": image if cfg_1688.get("enabled", True) else "",
@@ -1008,7 +1032,7 @@ def evaluate_clusters(
             d["supplier"] = source_1688.estimate_supplier(found, d["retail"]["price"], cfg_1688, market)
             d["fetched_at"] = found["fetched_at"] if d["supplier"] else d["fetched_at"]
     margins = {
-        cid: margin_pillar(d["retail"], d["supplier"], margin_cfg, d["fetched_at"])
+        cid: margin_pillar(d["retail"], d["supplier"], margin_cfg, d["fetched_at"], min_retail=floor)
         for cid, d in costs.items()
     }
 
@@ -1186,18 +1210,23 @@ def _blocked_terms(cfg: Dict[str, Any], category: str, title: str) -> List[str]:
 
 
 def score_clusters(
-    cluster_ids: List[str], *, enrich: bool = False, now: Optional[datetime] = None, country: str = "US"
+    cluster_ids: List[str],
+    *,
+    enrich: bool = False,
+    now: Optional[datetime] = None,
+    country: str = "US",
+    fetch_ads: Optional[bool] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """
     Pillars, final score, hard-gate ``reject_reasons`` and ``quality_reasons`` per cluster.
-    With ``enrich`` missing 1688 and trend data is fetched (paid Apify runs);
-    otherwise local data and caches only.
+    With ``enrich`` missing 1688, trend and ad check data is fetched (paid Apify runs);
+    otherwise local data and caches only. ``fetch_ads`` overrides ``enrich`` for the ad check.
     """
     cfg = load_scoring_config()
     brands = _blocked_brands(cfg)
     results = evaluate_clusters(
-        cluster_ids, fetch_trends=enrich, fetch_1688=enrich, fetch_ads=enrich, now=now,
-        country=country,
+        cluster_ids, fetch_trends=enrich, fetch_1688=enrich,
+        fetch_ads=enrich if fetch_ads is None else fetch_ads, now=now, country=country,
     )
     for r in results.values():
         r.update(final_score(r["pillars"], cfg))
@@ -1208,6 +1237,39 @@ def score_clusters(
         )
         r["quality_reasons"] = quality_reasons(r, cfg)
     return results
+
+
+def best_case_score(r: Dict[str, Any], cfg: Dict[str, Any]) -> float:
+    """
+    The final score if every pillar still missing (margin, trend, ads) came back at full points:
+    an upper bound no paid lookup can pass. Saturation stays as known, since a lookup can only add
+    to its penalty (a low trend, many advertisers).
+    """
+    pillars = dict(r["pillars"])
+    for key in ("margin", "trend", "ads"):
+        if not pillars[key].available:
+            pillars[key] = PillarResult(score=100.0, available=True)
+    return final_score(pillars, cfg)["final"]
+
+
+def enrich_clusters(
+    cluster_ids: List[str], *, now: Optional[datetime] = None, country: str = "US"
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Paid lookups of the clusters, cheapest first: the 1688 search and then the trend (for those
+    with a margin); the Meta ad check last, only for candidates it can still lift over
+    ``min_score``.
+    """
+    cfg = load_scoring_config()
+    fresh = score_clusters(cluster_ids, enrich=True, fetch_ads=False, now=now, country=country)
+    min_score = float(cfg["final"].get("min_score", 0))
+    ads_ids = [
+        cid for cid, r in fresh.items()
+        if "ads" in r["unfetched"] and not r["reject_reasons"] and best_case_score(r, cfg) >= min_score
+    ]
+    if ads_ids:
+        fresh.update(score_clusters(ads_ids, fetch_ads=True, now=now, country=country))
+    return fresh
 
 
 def _order(r: Dict[str, Any]) -> tuple:
@@ -1244,7 +1306,7 @@ def rank_candidates(
             r["cluster_id"] for r in sorted(results.values(), key=_order)
             if not r["reject_reasons"] and not (skip and skip(r))
         ][:enrich]
-        results.update(score_clusters(top, enrich=True, now=now, country=country))
+        results.update(enrich_clusters(top, now=now, country=country))
     return sorted(results.values(), key=_order)
 
 
@@ -1309,6 +1371,7 @@ def select_candidates(
     cfg = load_scoring_config()
     batch_size = max(1, int(cfg["final"]["enrich_batch"]))
     fetch_limit = int(cfg["final"]["enrich_max"]) if enrich else 0
+    min_score = float(cfg["final"].get("min_score", 0))
     sel = Selection()
 
     ranked = rank_candidates(category, now=now, country=country)
@@ -1342,6 +1405,13 @@ def select_candidates(
                 deferred.append(r)  # judged after this group, if still needed
                 continue
             fetch = bool(r.get("unfetched"))
+            best = best_case_score(r, cfg) if fetch else None
+            if best is not None and best < min_score:
+                # even full points from every lookup would leave it under the bar: nothing to buy
+                sel.judged += 1
+                sel.dropped.append({"cluster_id": r["cluster_id"], "title": r["title"],
+                                    "reasons": [f"bal aşağıdır (ən yaxşı halda {best:g} < {min_score:g})"]})
+                continue
             if fetch and sel.fetched + to_fetch >= fetch_limit:
                 if enrich:
                     sel.unchecked += 1
@@ -1353,7 +1423,7 @@ def select_candidates(
         queue = deferred + queue
 
         ids = [r["cluster_id"] for r, fetch in group if fetch]
-        fresh = score_clusters(ids, enrich=True, now=now, country=country) if ids else {}
+        fresh = enrich_clusters(ids, now=now, country=country) if ids else {}
         sel.fetched += len(ids)
         for r, _ in group:
             r = fresh.get(r["cluster_id"], r)

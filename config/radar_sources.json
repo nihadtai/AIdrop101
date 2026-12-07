@@ -603,10 +603,7 @@
       "geo": "US",
       "ttl_hours": 72,
       "start_usd": 0.00005,
-      "per_result_usd": 0.005,
-      "backup_actor": "unitbytes~google-trends-scraper",
-      "backup_start_usd": 0.00005,
-      "backup_per_result_usd": 0.0004
+      "per_result_usd": 0.005
     },
     "margin": {
       "amazon_to_dtc_uplift": 1.5,

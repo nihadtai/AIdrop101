@@ -57,10 +57,6 @@ def _checks() -> List[Tuple[str, Optional[str], List[Check]]]:
             ("scoring.trend.start_usd", trend.get("start_usd"), "apify-actor-start"),
             ("scoring.trend.per_result_usd", trend.get("per_result_usd"), "apify-default-dataset-item"),
         ]),
-        ("Google Trends (backup)", trend.get("backup_actor"), [
-            ("scoring.trend.backup_start_usd", trend.get("backup_start_usd"), "apify-actor-start"),
-            ("scoring.trend.backup_per_result_usd", trend.get("backup_per_result_usd"), "result-scraped"),
-        ]),
         ("1688 image search", s1688.get("actor"), [
             ("scoring.source_1688.start_usd", s1688.get("start_usd"), "run-base-fee"),
             ("scoring.source_1688.per_image_usd", s1688.get("per_image_usd"), "image-search"),

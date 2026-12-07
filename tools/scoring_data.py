@@ -113,59 +113,24 @@ def _run_primary_trends(batch: List[str], geo: str, cfg: Dict[str, Any]) -> Dict
     return _require_known_shape(items, batch, by_term)
 
 
-def _parse_backup_items(items: List[Dict[str, Any]], batch: List[str]) -> Dict[str, List[float]]:
-    """
-    ``unitbytes`` output: flat rows ``{keyword, date, value}`` or legacy ``{data: [{date, <kw>: v}]}``.
-    It marks no unfinished day in flat mode, so the newest point is always dropped.
-    """
-    points: Dict[str, List[tuple]] = defaultdict(list)
-    wanted = {k.lower() for k in batch}
-    for item in items:
-        if not isinstance(item, dict) or item.get("error"):
-            continue
-        if "keyword" in item and "value" in item:
-            points[str(item["keyword"]).strip().lower()].append((str(item.get("date")), float(item["value"])))
-        for row in item.get("data") or []:
-            for key, value in row.items():
-                if str(key).lower() in wanted:
-                    points[str(key).lower()].append((str(row.get("date")), float(value)))
-    return {kw: [v for _, v in sorted(rows)][:-1] for kw, rows in points.items()}
-
-
-def _run_backup_trends(batch: List[str], geo: str, cfg: Dict[str, Any]) -> Dict[str, List[float]]:
-    # worst case: every daily point is billed as one result
-    per_result = float(cfg.get("backup_per_result_usd", 0.00045))
-    items = apify_adapter.run_actor(
-        cfg["backup_actor"],
-        {"scrape_type": "interest_over_time", "keywords": batch, "compare_keywords": False,
-         "output_format": "flat", "timeframe_type": "predefined",
-         "predefined_timeframe": cfg.get("time_range", "today 3-m"),
-         "geo_selection_type": "Common Countries", "common_geo": geo},
-        max_charge_usd=len(batch) * 95 * per_result + 0.02,
-        start_usd=float(cfg.get("backup_start_usd", 0.00005)),
-        per_result_usd=per_result,
-        timeout_s=int(cfg.get("timeout_s", 290)),
-        purpose="trends",
-    )
-    return _require_known_shape(items, batch, _parse_backup_items(items, batch))
+_TIMELINE_KEY = "interestOverTime_timelineData"
 
 
 def _require_known_shape(items: list, batch: List[str], by_term: Dict[str, List[float]]) -> Dict[str, List[float]]:
-    """An unexpected output shape must not be cached as "no data" for every keyword."""
-    if items and not any(by_term.get(k.lower()) for k in batch):
+    """
+    An unexpected output shape must not be cached as "no data" for every keyword. An item that
+    carries the timeline key is understood even when the timeline is empty: Google Trends has
+    no data for a rare keyword, and that answer is cached like any other.
+    """
+    known = any(isinstance(i, dict) and _TIMELINE_KEY in i for i in items)
+    if items and not known and not any(by_term.get(k.lower()) for k in batch):
         keys = sorted(items[0])[:12] if isinstance(items[0], dict) else []
         raise apify_adapter.ApifyError(f"Google Trends output not understood, keys: {keys}")
     return by_term
 
 
 def _fetch_trend_batch(batch: List[str], geo: str, cfg: Dict[str, Any]) -> Dict[str, List[float]]:
-    try:
-        return _run_primary_trends(batch, geo, cfg)
-    except apify_adapter.ApifyError as e:
-        if not cfg.get("backup_actor"):
-            raise
-        logger.warning(f"Primary Google Trends actor failed, using the backup: {e}")
-        return _run_backup_trends(batch, geo, cfg)
+    return _run_primary_trends(batch, geo, cfg)
 
 
 def _cached_trends(keywords: List[str], cfg: Dict[str, Any]) -> tuple:

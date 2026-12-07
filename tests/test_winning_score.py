@@ -149,7 +149,7 @@ def test_unrecognised_trend_output_is_not_cached(radar_dir, monkeypatch):
     monkeypatch.setattr(sd.apify_adapter, "run_actor", lambda *a, **k: calls.append(1) or [{"foo": 1}])
     sd.get_trends(["vegetable chopper"], CFG["trend"], fetch=True)
     sd.get_trends(["vegetable chopper"], CFG["trend"], fetch=True)
-    assert len(calls) == 4  # primary + backup each time: nothing was cached
+    assert len(calls) == 2  # asked again: nothing was cached, and no other actor is tried
 
 
 # ── margin ───────────────────────────────────────────────────────────────────
@@ -329,6 +329,33 @@ def test_margin_comes_first_and_trends_only_where_there_is_one(radar_dir, monkey
     assert all(out[cid]["unfetched"] == [] for cid in out)
 
 
+def test_retail_floor_is_three_times_the_landed_cost_of_a_one_yuan_product():
+    floor = ws.retail_floor_usd(CFG["margin"])
+    assert 24.0 < floor < 26.0  # ~$8.4 landed (freight, 3PL fee, YunExpress) x 3, 2 % margin of safety
+    assert ws.retail_floor_usd({**CFG["margin"], "min_margin_multiple": 2.0}) < floor
+
+
+def test_no_1688_search_below_the_retail_floor(radar_dir, monkeypatch):
+    rh.add_observations([_amazon(7, 25, price=12.0, image="https://img/cheap.jpg"),
+                         _amazon(0, 8, price=12.0, image="https://img/cheap.jpg")])  # $18 retail estimate
+    pc.update_clusters()
+    with rh.connect() as conn:
+        cid = conn.execute("SELECT cluster_id FROM clusters").fetchone()[0]
+    calls = {"trends": [], "1688": []}
+    _stub_1688(monkeypatch, calls)
+
+    out = ws.score_clusters([cid], enrich=True, now=NOW)[cid]
+    assert calls == {"trends": [], "1688": []} and out["unfetched"] == []  # nothing bought, nothing pending
+    floor = ws.retail_floor_usd(CFG["margin"])
+    assert out["reject_reasons"] == [f"satış qiyməti marja üçün aşağıdır ($18.00 < ${floor:.2f})"]
+    assert out["pillars"]["margin"].details["retail_floor_usd"] == floor
+
+
+def test_a_known_supplier_is_judged_by_its_margin_not_the_floor():
+    m = ws.margin_pillar({"price": 20.0, "source": "shopify"}, _supplier(cost=1.0, extras=7.0), CFG["margin"], min_retail=25.0)
+    assert m.available and m.reject_reason.startswith("marja aşağıdır")
+
+
 def test_market_country_picks_trend_geo_and_1688_corridor(radar_dir, monkeypatch):
     rh.add_observations([_amazon(7, 25, price=26.0, image="https://img/c.jpg"),
                          _amazon(0, 8, price=26.0, image="https://img/c.jpg")])
@@ -371,26 +398,35 @@ def test_catalog_price_without_an_amazon_price_needs_three_agreeing_stores(radar
     assert sd.CatalogPrices().retail_price("vegetable chopper", None, [0.6, 2.5], 3, max_spread=2.5) is None
 
 
-# ── backup trends actor ──────────────────────────────────────────────────────
+# ── rare keywords and failures ───────────────────────────────────────────────
 
-def test_backup_trends_actor_is_used_only_when_the_primary_fails(radar_dir, monkeypatch):
+def test_a_rare_keyword_is_cached_as_no_data_and_not_asked_again(radar_dir, monkeypatch):
     actors = []
 
     def fake_run(actor, run_input, **kw):
         actors.append(actor)
-        if actor.startswith("apify~"):
-            raise sd.apify_adapter.ApifyError("HTTP 500")
-        return [{"keyword": "vegetable chopper", "date": f"2026-09-{d:02d}", "value": d} for d in range(1, 31)]
+        # what the actor answers for a keyword Google Trends has no data for (seen 2026-12-07)
+        return [{"searchTerm": t, "inputUrlOrTerm": t, "interestOverTime_timelineData": [], "interestBy": []}
+                for t in run_input["searchTerms"]]
 
     monkeypatch.setattr(sd.apify_adapter, "run_actor", fake_run)
-    got = sd.get_trends(["vegetable chopper"], CFG["trend"], fetch=True)
-    assert actors == ["apify~google-trends-scraper", "unitbytes~google-trends-scraper"]
-    assert got["vegetable chopper"]["series"] == list(range(1, 30))  # newest (unfinished) day dropped
+    assert sd.get_trends(["wine drinking attachment"], CFG["trend"], fetch=True) == {}
+    assert sd.get_trends(["wine drinking attachment"], CFG["trend"], fetch=True) == {}
+    assert actors == ["apify~google-trends-scraper"]  # one paid run, no second actor
+    assert sd.missing_trends(["wine drinking attachment"], CFG["trend"]) == []
 
 
-def test_backup_legacy_shape_is_understood():
-    items = [{"data": [{"date": "2026-09-01", "Chopper": 1}, {"date": "2026-09-02", "Chopper": 2}]}]
-    assert sd._parse_backup_items(items, ["chopper"]) == {"chopper": [1.0]}
+def test_a_failed_trends_run_is_not_cached(radar_dir, monkeypatch):
+    actors = []
+
+    def fail(actor, run_input, **kw):
+        actors.append(actor)
+        raise sd.apify_adapter.ApifyError("HTTP 500")
+
+    monkeypatch.setattr(sd.apify_adapter, "run_actor", fail)
+    assert sd.get_trends(["vegetable chopper"], CFG["trend"], fetch=True) == {}
+    assert actors == ["apify~google-trends-scraper"]
+    assert sd.missing_trends(["vegetable chopper"], CFG["trend"]) == ["vegetable chopper"]  # asked again next run
 
 
 # ── 1688 image search ────────────────────────────────────────────────────────
@@ -618,8 +654,8 @@ def twelve_unchecked(monkeypatch):
     ranked = [_cand(f"c{i}", f"kitchen tool{i}", margin=False, unfetched=["1688"]) for i in range(12)]
     state = {"calls": [], "passing": set()}
 
-    def fake_score(ids, *, enrich=False, now=None, country="US"):
-        assert enrich
+    def fake_score(ids, *, enrich=False, now=None, country="US", fetch_ads=None):
+        assert enrich and fetch_ads is False  # the ad check waits for the trend and the margin
         state["calls"].append(list(ids))
         return {cid: _cand(cid, f"kitchen tool{cid[1:]}", margin=cid in state["passing"]) for cid in ids}
 
@@ -662,6 +698,52 @@ def test_pool_ids_go_before_the_ranked_radar(monkeypatch):
     monkeypatch.setattr(ws, "score_clusters", lambda ids, **k: {"p": outside} if ids == ["p"] else {})
     sel = ws.select_candidates("kitchen", limit=2, first=["p", "b"])
     assert [r["cluster_id"] for r in sel.picked] == ["b", "p"]
+
+
+def test_best_case_score_fills_only_the_missing_pillars():
+    r = _cand("a", "garlic press", margin=False)
+    full = ws.final_score(_pillars(margin=100.0, ads=ws.PillarResult(score=100.0, available=True)), CFG)["final"]
+    assert ws.best_case_score(r, CFG) == full
+    # known pillars stay as they are: only the missing ad check counts as full points
+    known = ws.final_score(_pillars(ads=ws.PillarResult(score=100.0, available=True)), CFG)["final"]
+    assert ws.best_case_score(_cand("b", "garlic press"), CFG) == known < full
+
+
+def test_a_candidate_that_cannot_reach_the_bar_is_not_paid_for(monkeypatch):
+    slow = _cand("slow", "garlic press", margin=False, unfetched=["1688"])
+    slow["pillars"].update(velocity=ws.PillarResult(score=5.0, available=True),
+                           saturation=ws.PillarResult(score=100.0, available=True))
+    ranked = [slow, _cand("ok", "herb scissors", margin=False, unfetched=["1688"])]
+    calls = []
+    monkeypatch.setattr(ws, "rank_candidates", lambda *a, **k: ranked)
+    monkeypatch.setattr(ws, "score_clusters", lambda ids, **k: calls.append(list(ids)) or {"ok": _cand("ok", "herb scissors")})
+    sel = ws.select_candidates("kitchen")
+    assert calls == [["ok"]] and sel.fetched == 1 and [r["cluster_id"] for r in sel.picked] == ["ok"]
+    assert sel.dropped[0]["cluster_id"] == "slow" and sel.dropped[0]["reasons"][0].startswith("bal aşağıdır (ən yaxşı halda")
+
+
+def test_the_ad_check_comes_last_and_only_where_it_can_still_lift(monkeypatch):
+    def scored(cid, final, velocity):
+        r = _cand(cid, f"tool {cid}", final=final, unfetched=["ads"])
+        r["pillars"]["velocity"] = ws.PillarResult(score=velocity, available=True)
+        return r
+
+    first = {"high": scored("high", 50.0, 80.0), "hopeless": scored("hopeless", 5.0, 1.0)}
+    first["hopeless"]["pillars"].update(trend=ws.PillarResult(score=0.0, available=True),
+                                        margin=ws.PillarResult(score=0.0, available=True),
+                                        saturation=ws.PillarResult(score=100.0, available=True))
+    first["rejected"] = scored("rejected", 60.0, 90.0)
+    first["rejected"]["reject_reasons"] = ["doymuş məhsul siyahısındadır"]
+    calls = []
+
+    def fake_score(ids, *, enrich=False, fetch_ads=None, now=None, country="US"):
+        calls.append((list(ids), enrich, fetch_ads))
+        return {cid: first[cid] for cid in ids} if enrich else {cid: _cand(cid, f"tool {cid}") for cid in ids}
+
+    monkeypatch.setattr(ws, "score_clusters", fake_score)
+    out = ws.enrich_clusters(["high", "hopeless", "rejected"])
+    assert calls == [(["high", "hopeless", "rejected"], True, False), (["high"], False, True)]
+    assert out["high"]["unfetched"] == [] and out["hopeless"]["unfetched"] == ["ads"]
 
 
 def test_cache_only_selection_makes_no_lookup(monkeypatch):
