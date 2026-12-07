@@ -471,6 +471,35 @@ def test_1688_estimate_is_withheld(monkeypatch, prices, extra):
     assert s1688.estimate_supplier(quote, 39.0, CFG["source_1688"]) is None
 
 
+def _m(prices):
+    return [{"offer_id": str(i), "price_cny": p} for i, p in enumerate(prices)]
+
+
+@pytest.mark.parametrize("prices, group", [
+    ([14, 21, 28], [14, 21, 28]),                                  # all agree
+    ([2.01, 1.5, 1.35, 7.99, 1.25, 1.8], [2.01, 1.5, 1.35, 1.25, 1.8]),  # one bundle at 6x: dropped, not the search
+    # the utensil holder of 2026-12-06: parts at ¥0.15-0.22 among holders at ¥2.4-6.5
+    ([5.25, 2.5, 2.42, 0.22, 0.22, 2.5, 0.15, 6.5], [5.25, 2.5, 2.42, 2.5, 6.5]),
+    ([1, 1, 9, 9], []),                                            # two pairs: neither has min_matches
+])
+def test_price_consensus_keeps_the_largest_agreeing_group(prices, group):
+    assert [m["price_cny"] for m in s1688.price_consensus(_m(prices), 5.0, 3)] == group
+
+
+def test_price_consensus_prefers_the_visually_closer_group():
+    # two groups of three: the one with the earlier (closer) matches wins
+    assert [m["offer_id"] for m in s1688.price_consensus(_m([1, 30, 1.2, 31, 1.1, 32]), 2.0, 3)] == ["0", "2", "4"]
+
+
+def test_1688_estimate_uses_the_agreeing_matches_and_says_so(monkeypatch):
+    monkeypatch.setattr(s1688, "_fx_cny_per_usd", lambda: 7.0)
+    quote = {"candidates": [s1688._candidate(m) for m in _block([14, 21, 0.3, 28, 0.2])["results"]]}
+    supplier = s1688.estimate_supplier(quote, 39.0, CFG["source_1688"])
+    assert supplier["price_cny"] == 21 and supplier["matches"] == 3 and supplier["results"] == 5
+    m = ws.margin_pillar({"price": 39.0, "source": "amazon_estimate"}, supplier, CFG["margin"])
+    assert "5 nəticədən qiyməti uyğun 3 şəklin medianı ¥21" in m.evidence[1]["value"]
+
+
 @pytest.mark.parametrize("items", [[{"foo": 1}], [{"type": "imageResult", "status": "RISK_CONTROL"}]])
 def test_1688_bad_output_is_not_cached(radar_dir, monkeypatch, items):
     monkeypatch.setattr(s1688.apify_adapter, "run_actor", lambda *a, **k: items)

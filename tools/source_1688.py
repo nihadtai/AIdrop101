@@ -120,25 +120,41 @@ def _fx_cny_per_usd() -> float:
         return economics_config.fx_fallback()
 
 
+def price_consensus(matches: List[Dict[str, Any]], max_spread: float, min_matches: int) -> List[Dict[str, Any]]:
+    """
+    The largest group of matches whose prices lie within ``max_spread`` of each other, or ``[]``
+    below ``min_matches``. An image search also returns look-alike parts and accessories at a
+    fraction of the price (or bundles at a multiple): they fall outside the group instead of
+    voiding the whole search. Between equal groups the one with the visually closer matches
+    (earlier in the result order) wins.
+    """
+    ranked = sorted(range(len(matches)), key=lambda i: matches[i]["price_cny"])
+    best: List[int] = []
+    for start, low in enumerate(ranked):
+        group = [i for i in ranked[start:] if matches[i]["price_cny"] <= matches[low]["price_cny"] * max_spread]
+        if (len(group), -sum(group)) > (len(best), -sum(best)):
+            best = group
+    return [matches[i] for i in sorted(best)] if len(best) >= min_matches else []
+
+
 def estimate_supplier(
     quote: Dict[str, Any], retail: Optional[float], cfg: Dict[str, Any], country: str = "US"
 ) -> Optional[Dict[str, Any]]:
     """
-    Landed-cost estimate from the closest visual matches, or ``None`` when there are too few
-    or their prices are too far apart to be the same product. ``country`` picks the
-    YunExpress line; the product weight is unknown, so the configured default weight is used.
+    Landed-cost estimate from the visual matches that agree on a price (``price_consensus``), or
+    ``None`` when too few do. ``country`` picks the YunExpress line; the product weight is
+    unknown, so the configured default weight is used.
     """
     if not retail:
         return None
     max_moq = int(cfg.get("max_moq", 10))
-    usable = [
+    pool = [
         c for c in quote.get("candidates", []) if c["dropship_price"] or c["moq"] <= max_moq
-    ][: int(cfg.get("top_matches", 5))]
-    if len(usable) < int(cfg.get("min_matches", 3)):
+    ][: int(cfg.get("top_matches", 8))]
+    usable = price_consensus(pool, float(cfg.get("max_price_spread", 5.0)), int(cfg.get("min_matches", 3)))
+    if not usable:
         return None
     prices = [c["price_cny"] for c in usable]
-    if max(prices) / min(prices) > float(cfg.get("max_price_spread", 5.0)):
-        return None
 
     cny = statistics.median(prices)
     fx = _fx_cny_per_usd()
@@ -160,4 +176,5 @@ def estimate_supplier(
         "country": economics_config.iso_country(country),
         "price_cny": round(cny, 2),
         "matches": len(usable),
+        "results": len(pool),
     }

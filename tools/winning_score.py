@@ -106,8 +106,8 @@ DEFAULTS: Dict[str, Any] = {
         "max_charge_usd": 0.05,
         "timeout_s": 240,
         "max_results": 8,
-        "top_matches": 5,
-        "min_matches": 3,
+        "top_matches": 8,                 # matches looked at; the price is the median of those that agree
+        "min_matches": 3,                 # ... at least this many, within max_price_spread of each other
         "max_price_spread": 5.0,
         "max_moq": 10,
         "min_cost_share": 0.02,
@@ -684,6 +684,14 @@ def _market_price(retail: Optional[Dict[str, Any]]) -> tuple:
     return None, ""
 
 
+def _matches_text(supplier: Dict[str, Any]) -> str:
+    """"5 oxşar şəklin" or, when some matches disagreed on the price, "8 nəticədən qiyməti uyğun 5 şəklin"."""
+    matches, results = supplier.get("matches"), supplier.get("results")
+    if results and results > matches:
+        return f"{results} nəticədən qiyməti uyğun {matches} şəklin"
+    return f"{matches} oxşar şəklin"
+
+
 def retail_floor_usd(cfg: Dict[str, Any], country: str = "US") -> float:
     """
     The lowest retail price at which a 1688 product can still reach ``min_margin_multiple``: the
@@ -749,7 +757,7 @@ def margin_pillar(
         supplier_hint={"offer_id": supplier.get("pid"), "url": supplier.get("url"), "cost": cost},
     )
     cost_text = (
-        f"1688 təxmini: {supplier['matches']} oxşar şəklin medianı ¥{supplier['price_cny']:g} = ${cost:.2f}, "
+        f"1688 təxmini: {_matches_text(supplier)} medianı ¥{supplier['price_cny']:g} = ${cost:.2f}, "
         f"üstəgəl Çin daxili çatdırılma, 3PL agent haqqı və YunExpress ${shipping:.2f} = {multiple}x"
     )
     return PillarResult(
