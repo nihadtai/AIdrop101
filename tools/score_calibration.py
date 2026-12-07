@@ -37,6 +37,8 @@ logger = logging.getLogger(__name__)
 
 # shown: still on the screen or the run was left; not_chosen: another product was approved
 DECISIONS = ("shown", "approved", "not_chosen", "rejected", "brand", "research")
+# optional reason picked on the approval screen when rejecting (labels: web ProductGate, dashboard)
+REJECT_REASONS = ("brand", "commodity", "low_margin", "saturated", "other")
 BANDS = (0, 30, 40, 50, 60, 70)
 MIN_DECISIONS = 30
 
@@ -106,6 +108,45 @@ def record_decisions(decisions: Dict[str, str], now: Optional[str] = None) -> in
             [(d, at, k) for k, d in wanted.items()],
         )
         return conn.total_changes - before
+
+
+def record_reasons(reasons: Dict[str, str]) -> int:
+    """Store the optional reason of rejected rows: ``{decision_id: reason}`` (``REJECT_REASONS``)."""
+    wanted = {k: v for k, v in reasons.items() if k and v in REJECT_REASONS}
+    if not wanted:
+        return 0
+    with radar_history.connect() as conn:
+        before = conn.total_changes
+        conn.executemany("UPDATE score_decisions SET reason = ? WHERE decision_id = ?", [(r, k) for k, r in wanted.items()])
+        return conn.total_changes - before
+
+
+def decision_examples(limit: int = 12) -> Dict[str, List[Any]]:
+    """
+    What users told about shown products, newest first, one entry per title: ``good`` = titles
+    they approved, ``bad`` = ``(title, reason)`` of products rejected *with* a reason (a brand
+    mark counts as one). A plain rejection says nothing about the product (users reject to see
+    other products) and is left out.
+    """
+    with radar_history.connect() as conn:
+        rows = conn.execute(
+            "SELECT title, decision, reason FROM score_decisions WHERE title != '' AND "
+            "(decision = 'approved' OR decision = 'brand' OR (decision = 'rejected' AND reason IS NOT NULL)) "
+            "ORDER BY COALESCE(decided_at, shown_at) DESC"
+        ).fetchall()
+    good: List[str] = []
+    bad: List[tuple] = []
+    seen: set = set()
+    for r in rows:
+        title = str(r["title"]).strip()
+        if title.lower() in seen:
+            continue
+        seen.add(title.lower())
+        if r["decision"] == "approved" and len(good) < limit:
+            good.append(title)
+        elif r["decision"] != "approved" and len(bad) < limit:
+            bad.append((title, r["reason"] or "brand"))
+    return {"good": good, "bad": bad}
 
 
 def approval_decisions(shown: Iterable[Dict[str, Any]], chosen: Optional[Dict[str, Any]], decision: str) -> Dict[str, str]:

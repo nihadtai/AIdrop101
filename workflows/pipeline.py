@@ -131,6 +131,25 @@ def _record_score_decisions(shown: List[Dict[str, Any]], chosen: Dict[str, Any] 
         logger.warning(f"Score decision not recorded: {err}")
 
 
+def _record_reject_reasons(shown: List[Dict[str, Any]], reasons: Any) -> None:
+    """The optional reasons picked on the approval screen (``{"0": "commodity", ...}`` by position):
+    Agent 1's dropship-fit screen learns from them (``tools.product_screen``); a rejection
+    without a reason teaches nothing, since users also reject to see other products."""
+    if not isinstance(reasons, dict):
+        return
+    try:
+        from tools import score_calibration
+
+        by_id = {}
+        for key, reason in reasons.items():
+            idx = int(key) if str(key).isdigit() else -1
+            if 0 <= idx < len(shown) and shown[idx].get("score_decision_id"):
+                by_id[str(shown[idx]["score_decision_id"])] = str(reason or "").strip().lower()
+        score_calibration.record_reasons(by_id)
+    except Exception as err:
+        logger.warning(f"Reject reasons not recorded: {err}")
+
+
 def _brand_decision(
     state: ECommerceState, products: List[Dict[str, Any]], decision_str: str, decision: Dict[str, Any]
 ) -> dict:
@@ -258,6 +277,8 @@ def human_approval_product(state: ECommerceState) -> dict:
     _record_score_decisions(
         products[:3], selected_product, "rejected" if is_rejected else "research" if is_research else "approved"
     )
+    if is_rejected and isinstance(decision, dict):
+        _record_reject_reasons(products[:3], decision.get("reject_reasons"))
 
     if is_rejected:
         status_text = "rədd edildi (yeni məhsullar axtarılacaq)"

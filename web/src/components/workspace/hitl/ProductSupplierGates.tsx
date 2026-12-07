@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { CheckCircle2, ExternalLink, Loader2, Search, Tag, XCircle } from "lucide-react";
 import { apiJson } from "@/lib/pipelineApi";
 import {
@@ -178,9 +178,23 @@ function BrandMark({
   );
 }
 
+// Optional reason per product when re-running Agent 01 (backend: score_calibration.REJECT_REASONS).
+// Agent 01's dropship-fit check learns only from rejections that carry a reason.
+const REJECT_REASONS: [string, string][] = [
+  ["", "No reason"],
+  ["brand", "Brand / licensed"],
+  ["commodity", "Ordinary product"],
+  ["low_margin", "Low margin"],
+  ["saturated", "Saturated"],
+  ["other", "Other"],
+];
+
 /* ═══════════════════════ 01. Product Gate ═══════════════════════ */
 export function ProductGate({ pending, fallbackMessage, busy, error, submit }: GateProps) {
   const products: any[] = pending?.products || [];
+  const [reasons, setReasons] = useState<Record<string, string>>({});
+  useEffect(() => setReasons({}), [pending]); // new products, new reasons
+  const picked = Object.fromEntries(Object.entries(reasons).filter(([, v]) => v));
 
   return (
     <GateShell
@@ -192,7 +206,7 @@ export function ProductGate({ pending, fallbackMessage, busy, error, submit }: G
           <button
             type="button"
             disabled={busy}
-            onClick={() => submit("rejected")}
+            onClick={() => submit("rejected", Object.keys(picked).length ? { reject_reasons: picked } : {})}
             className="btn-secondary !border-red-500/35 !text-[12.5px] !text-[var(--status-danger-fg)]"
           >
             <XCircle size={14} /> Re-run Agent 01 Research
@@ -284,6 +298,20 @@ export function ProductGate({ pending, fallbackMessage, busy, error, submit }: G
                   <CheckCircle2 size={13} /> Select Option #{i + 1}
                 </button>
                 <BrandMark key={p.radar_cluster_id || i} index={i} guess={p.brand_guess || ""} busy={busy} submit={submit} />
+                <select
+                  value={reasons[String(i)] || ""}
+                  disabled={busy}
+                  onChange={(e) => setReasons((r) => ({ ...r, [String(i)]: e.target.value }))}
+                  title="Optional: why this product is not wanted, sent with Re-run Agent 01"
+                  aria-label={`Reject reason of option ${i + 1}`}
+                  className={`${hitlInp} !py-1.5 !text-[12px]`}
+                >
+                  {REJECT_REASONS.map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {value ? `If re-run: ${label}` : "If re-run: no reason"}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
           ))}

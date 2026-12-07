@@ -38,8 +38,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from tools import (
-    brand_blocklist, economics_config, meta_ads_library, radar_common, radar_history, scoring_data,
-    shopify_store_validator, source_1688,
+    brand_blocklist, economics_config, meta_ads_library, product_screen, radar_common, radar_history,
+    scoring_data, shopify_store_validator, source_1688,
 )
 from tools.cargo_3pl import calculate_1688_yunexpress_landed_cost
 from tools.product_clusters import CatalogIndex
@@ -155,6 +155,19 @@ DEFAULTS: Dict[str, Any] = {
         # at most enrich_max per run, until it has 3 that pass
         "enrich_batch": 3,
         "enrich_max": 9,
+        # rank_key bonus for a product also seen on TikTok Shop, in a TikTok/Instagram video or in a
+        # Meta ad (closer to what dropship stores sell than an Amazon-only best seller); 0 = off
+        "social_proof_bonus": 10.0,
+    },
+    # Gemini's dropship fit of the candidates before any paid lookup (tools/product_screen.py)
+    "screen": {
+        "enabled": True,
+        "model": "gemini-3.5-flash-lite",
+        "batch_size": 30,
+        "max_per_run": 60,   # the first candidates of the queue Agent 1 asks about in a run
+        "min_fit": 50,       # below it a candidate is dropped without a lookup
+        "drop_flags": ["brand_or_licensed", "adult"],  # dropped whatever the fit
+        "examples": 12,      # approved / rejected-with-reason titles shown to the model
     },
     # Daily paid enrichment by the webapp scheduler; off until the Apify account is funded
     "scheduler": {
@@ -417,6 +430,8 @@ def _meta_ad_velocity(items: List[List[Dict[str, Any]]], now: datetime, cfg: Dic
 
 
 SOCIAL_SOURCES = ("tiktok_video", "instagram_post")
+# where dropship stores sell and advertise: a product seen there earns final.social_proof_bonus
+SOCIAL_PROOF_SOURCES = {"tiktok_shop", *SOCIAL_SOURCES, "meta_ad"}
 _SOCIAL_LABELS = {"tiktok_video": ("TikTok", "video"), "instagram_post": ("Instagram", "post")}
 # a platform counts once towards the cross-platform bonus (a TikTok Shop best seller and a
 # viral TikTok video are both TikTok)
@@ -1003,6 +1018,10 @@ def evaluate_clusters(
         return {}
 
     queries = {c["cluster_id"]: scoring_data.sourcing_query(c["title"]) for c in clusters}
+    # the trend and the ad check search Gemini's keyword when the candidate was screened (the
+    # catalogue retail price keeps the title's words: a generic keyword would match other products)
+    screened = product_screen.cached([(c["cluster_id"], c["title"]) for c in clusters])
+    terms = {cid: (screened.get(cid) or {}).get("keyword") or q for cid, q in queries.items()}
     catalog_prices = scoring_data.CatalogPrices()
     catalog_stores = CatalogIndex()
     users = scoring_data.count_users_shown([c["title"] for c in clusters])
@@ -1045,12 +1064,12 @@ def evaluate_clusters(
     }
 
     # 2. demand trend and ads: from the caches for all, fetched only where they can still matter
-    trends = scoring_data.get_trends(list(queries.values()), trend_cfg, fetch=False)
+    trends = scoring_data.get_trends(list(terms.values()), trend_cfg, fetch=False)
     margin_first = bool(cfg["final"].get("require_margin", True))
-    wanted = [queries[cid] for cid in costs if margins[cid].available or not margin_first]
+    wanted = [terms[cid] for cid in costs if margins[cid].available or not margin_first]
     ads_on = bool(cfg["ads"].get("enabled"))
     check_cfg = meta_ads_library.check_config()
-    checks = meta_ads_library.get_ad_checks(list(queries.values()), fetch=False, cfg=check_cfg, now=now) if ads_on else {}
+    checks = meta_ads_library.get_ad_checks(list(terms.values()), fetch=False, cfg=check_cfg, now=now) if ads_on else {}
     jobs: Dict[str, Callable[[], Dict[str, Dict[str, Any]]]] = {}
     if fetch_trends and wanted:
         jobs["trends"] = lambda: scoring_data.get_trends(wanted, trend_cfg, fetch=True)
@@ -1068,10 +1087,10 @@ def evaluate_clusters(
     # 3. saturation and the result
     result: Dict[str, Dict[str, Any]] = {}
     for c in clusters:
-        cid, obs, query = c["cluster_id"], c["observations"], queries[c["cluster_id"]]
+        cid, obs, query, term = c["cluster_id"], c["observations"], queries[c["cluster_id"]], terms[c["cluster_id"]]
         d = costs[cid]
-        trend = trend_pillar(trends.get(query), query, trend_cfg)
-        check = checks.get(query.strip().lower())
+        trend = trend_pillar(trends.get(term), term, trend_cfg)
+        check = checks.get(term.strip().lower())
         reviews = [r["reviews"] for r in _latest_value(obs, "amazon", "reviews").values()]
         first_seen = min((t for r in obs if (t := radar_common.parse_iso(r["observed_at"]))), default=None)
         own_stores = {r.get("origin") for r in obs if r["source"] == "shopify"}
@@ -1095,15 +1114,16 @@ def evaluate_clusters(
         unfetched: List[str] = []
         if d["image_1688"] and found_1688.get(cid) is None:
             unfetched.append("1688")
-        if query in trend_unknown:
+        if term in trend_unknown:
             unfetched.append("trend")
-        if query.strip().lower() in ads_unknown:
+        if term.strip().lower() in ads_unknown:
             unfetched.append("ads")
 
         image_rows = [r for r in obs if r.get("image")]  # oldest first
         url_rows = [r for r in obs if r.get("url")]
         result[cid] = {
             "cluster_id": cid, "title": c["title"], "category": c["category"], "query": query,
+            "keyword": term, "screen": screened.get(cid),
             "image": image_rows[-1]["image"] if image_rows else "",
             "url": url_rows[-1]["url"] if url_rows else "",
             "unfetched": unfetched,
@@ -1236,8 +1256,13 @@ def score_clusters(
         cluster_ids, fetch_trends=enrich, fetch_1688=enrich,
         fetch_ads=enrich if fetch_ads is None else fetch_ads, now=now, country=country,
     )
+    bonus = float(cfg["final"].get("social_proof_bonus", 0) or 0)
     for r in results.values():
         r.update(final_score(r["pillars"], cfg))
+        # only the order changes: the score shown and the quality bar stay the pillars' own
+        r["social_proof"] = bool({e.get("source") for e in r["pillars"]["velocity"].evidence} & SOCIAL_PROOF_SOURCES)
+        if r["social_proof"] and bonus:
+            r["rank_key"] = round(r["rank_key"] + bonus, 1)
         r["reject_reasons"] = gate_reasons(
             r["title"], r["pillars"], brands,
             blocked_terms=_blocked_terms(cfg, r["category"], r["title"]),
@@ -1351,8 +1376,33 @@ class Selection:
         return "; ".join(parts)
 
 
+def _screen_queue(queue: List[Dict[str, Any]], cfg: Dict[str, Any], sel: Selection) -> List[Dict[str, Any]]:
+    """
+    Gemini's dropship fit of the first ``max_per_run`` candidates of the queue (cached ones are
+    free): an unfit one leaves the queue before any paid lookup. Unscreened candidates (no key,
+    a failed batch, further down the queue) stay.
+    """
+    if not cfg.get("enabled", True) or not queue:
+        return queue
+    answers = product_screen.screen(queue[: int(cfg.get("max_per_run", 60))], cfg)
+    min_fit, drop_flags = float(cfg.get("min_fit", 0)), list(cfg.get("drop_flags") or [])
+    kept: List[Dict[str, Any]] = []
+    for r in queue:
+        answer = answers.get(r["cluster_id"])
+        if answer:
+            r["screen"] = answer
+            r["keyword"] = answer.get("keyword") or r.get("keyword") or r["query"]
+        why = product_screen.reject_reason(answer, min_fit, drop_flags)
+        if why:
+            sel.judged += 1
+            sel.dropped.append({"cluster_id": r["cluster_id"], "title": r["title"], "reasons": [why]})
+        else:
+            kept.append(r)
+    return kept
+
+
 def _head(r: Dict[str, Any]) -> str:
-    return (r["query"].split() or [r["cluster_id"]])[-1].rstrip("s")
+    return ((r.get("keyword") or r["query"]).split() or [r["cluster_id"]])[-1].rstrip("s")
 
 
 def select_candidates(
@@ -1397,6 +1447,8 @@ def select_candidates(
             sel.seen += 1
         else:
             queue.append(r)
+
+    queue = _screen_queue(queue, cfg["screen"], sel)
 
     heads: set = set()
     while len(sel.picked) < limit and queue:

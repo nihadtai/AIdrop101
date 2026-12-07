@@ -253,6 +253,8 @@ class ApproveRequest(BaseModel):
     selected_catalog_id: Optional[str] = None
     feedback: Optional[str] = None
     brand_term: Optional[str] = None  # "brand_N": the brand to block, as edited on the approval screen
+    # "rejected": optional reason per shown product, {"0": "commodity", ...} (score_calibration.REJECT_REASONS)
+    reject_reasons: Optional[Dict[str, str]] = None
     thread_id: str = "web_run_1"
 
 
@@ -1476,6 +1478,12 @@ async def approve_pipeline(req: ApproveRequest, request: Request):
             decision_dict["feedback"] = req.feedback.strip()
 
         session.approval_decision = decision_dict if len(decision_dict) > 1 else req.decision
+    elif req.decision == "rejected" and req.reject_reasons:
+        session.approval_decision = {
+            "decision": req.decision,
+            "reject_reasons": {str(k): str(v) for k, v in req.reject_reasons.items() if v},
+            **({"feedback": req.feedback.strip()} if req.feedback and req.feedback.strip() else {}),
+        }
     else:
         if req.feedback and req.feedback.strip():
             session.approval_decision = {"decision": req.decision, "feedback": req.feedback.strip()}

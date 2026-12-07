@@ -9,8 +9,10 @@ This module keeps an append-only history in ``data/radar/radar_history.db``:
 * ``catalog_index`` - every product of every tracked Shopify store (used to count how many
   stores sell something, i.e. saturation)
 * ``clusters`` / ``cluster_members`` - filled by ``tools.product_clusters``
-* ``score_decisions`` - what users did with the products Agent 1 showed (``tools.score_calibration``);
-  never pruned, it is the calibration data
+* ``score_decisions`` - what users did with the products Agent 1 showed (``tools.score_calibration``),
+  with the reason of a rejection when the user gave one; never pruned, it is the calibration data
+* caches of paid or LLM answers: ``trend_cache``, ``cj_cache`` (1688), ``ads_cache``,
+  ``social_cache`` (caption names), ``screen_cache`` (dropship fit, ``tools.product_screen``)
 
 Item keys: Amazon = ASIN, Shopify = product URL (the only identifier old reports also carry),
 TikTok Shop = product id, TikTok video / Instagram post = their id, Meta ad = landing product URL
@@ -44,6 +46,7 @@ OBSERVATION_FIELDS = (
 
 # Columns added after the first release: ALTER TABLE for databases created before them.
 _ADDED_COLUMNS = {"sold": "INTEGER", "views": "INTEGER", "posted_at": "TEXT"}
+_ADDED_DECISION_COLUMNS = {"reason": "TEXT"}  # score_decisions: why the user rejected a product, when they said
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS observations (
@@ -74,6 +77,7 @@ CREATE TABLE IF NOT EXISTS trend_cache (cache_key TEXT PRIMARY KEY, fetched_at T
 CREATE TABLE IF NOT EXISTS cj_cache (cache_key TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ads_cache (cache_key TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS social_cache (cache_key TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS screen_cache (cache_key TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS score_decisions (
     decision_id TEXT PRIMARY KEY, shown_at TEXT NOT NULL, user_id TEXT NOT NULL, thread_id TEXT NOT NULL DEFAULT '',
     cluster_id TEXT NOT NULL, title TEXT, category TEXT, country TEXT, final REAL, confidence REAL,
@@ -94,10 +98,11 @@ def _migrate(conn: sqlite3.Connection, path: str) -> None:
     """Add the columns of ``_ADDED_COLUMNS`` an older database lacks (once per path and process)."""
     if path in _migrated:
         return
-    have = {row[1] for row in conn.execute("PRAGMA table_info(observations)")}
-    for name, kind in _ADDED_COLUMNS.items():
-        if name not in have:
-            conn.execute(f"ALTER TABLE observations ADD COLUMN {name} {kind}")
+    for table, added in (("observations", _ADDED_COLUMNS), ("score_decisions", _ADDED_DECISION_COLUMNS)):
+        have = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in added.items():
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
     conn.commit()
     _migrated.add(path)
 
@@ -253,4 +258,5 @@ def prune(days: int = 120) -> int:
         conn.execute("DELETE FROM cj_cache WHERE fetched_at < ?", (cutoff,))
         conn.execute("DELETE FROM ads_cache WHERE fetched_at < ?", (cutoff,))
         conn.execute("DELETE FROM social_cache WHERE fetched_at < ?", (cutoff,))
+        conn.execute("DELETE FROM screen_cache WHERE fetched_at < ?", (cutoff,))
         return conn.total_changes - before

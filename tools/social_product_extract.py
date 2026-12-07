@@ -149,8 +149,11 @@ def _linked_product(links: List[str], http: PoliteSession) -> Optional[Dict[str,
 
 # ──────────────────────────── GEMINI ─────────────────────────────────────────
 
-def gemini_llm(prompt: str, system: str, schema: Dict[str, Any]) -> str:
-    """One JSON answer from the configured model, then the fallback models in turn."""
+def gemini_llm(
+    prompt: str, system: str, schema: Dict[str, Any], *, agent: str = AGENT_NAME, model: Optional[str] = None
+) -> str:
+    """One JSON answer from ``model`` (default: the configured extract model), then the fallback
+    models in turn. Tokens are recorded under ``agent``."""
     from google import genai
     from google.genai import types
 
@@ -160,22 +163,23 @@ def gemini_llm(prompt: str, system: str, schema: Dict[str, Any]) -> str:
     if not key:
         raise RuntimeError("GOOGLE_API_KEY təyin edilməyib")
     client = genai.Client(api_key=key)
-    models = list(dict.fromkeys([str(extract_config()["model"]), *fallback_models(TOOLS_FALLBACK_MODELS)]))
+    first = str(model or extract_config()["model"])
+    models = list(dict.fromkeys([first, *fallback_models(TOOLS_FALLBACK_MODELS)]))
     config = types.GenerateContentConfig(
         system_instruction=system, temperature=0.1, max_output_tokens=8192,
         response_mime_type="application/json", response_json_schema=schema,
         http_options=types.HttpOptions(timeout=90000, retry_options=types.HttpRetryOptions(attempts=1)),
     )
     last: Optional[Exception] = None
-    for model in models:
+    for name in models:
         try:
-            response = client.models.generate_content(model=model, contents=prompt, config=config)
-            record_llm_usage(AGENT_NAME, model, response)
+            response = client.models.generate_content(model=name, contents=prompt, config=config)
+            record_llm_usage(agent, name, response)
             if response.text:
                 return response.text
         except Exception as err:
             last = err
-            logger.warning(f"Gemini {model} did not name the products: {str(err)[:160]}")
+            logger.warning(f"Gemini {name} did not answer ({agent}): {str(err)[:160]}")
     raise last or RuntimeError("Gemini cavab vermədi")
 
 

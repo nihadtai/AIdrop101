@@ -80,6 +80,44 @@ def test_brand_marks_only_the_products_that_leave_and_research_can_be_followed_b
     assert _rows()["c2"]["decision"] == "approved"
 
 
+def test_a_rejection_keeps_the_reasons_picked_on_the_cards(radar_dir, monkeypatch):
+    products = _shown([_product("c1", 60.0), _product("c2", 50.0), _product("c3", 40.0)])
+    monkeypatch.setattr(wp, "interrupt", lambda payload: {
+        "decision": "rejected", "reject_reasons": {"0": "Commodity", "2": "brand", "7": "other", "x": "saturated"}})
+    wp.human_approval_product({"user_id": "u1", "products": products, "human_approvals": []})
+    rows = _rows()
+    assert {cid: r["decision"] for cid, r in rows.items()} == {"c1": "rejected", "c2": "rejected", "c3": "rejected"}
+    assert {cid: r["reason"] for cid, r in rows.items()} == {"c1": "commodity", "c2": None, "c3": "brand"}
+
+
+@pytest.mark.parametrize("reasons, expected", [
+    ({"0": "commodity", "1": ""}, {"decision": "rejected", "reject_reasons": {"0": "commodity"}}),
+    (None, "rejected"),  # no reason picked: the plain decision, as before
+])
+def test_the_approve_endpoint_passes_the_reasons_on(monkeypatch, reasons, expected):
+    import threading
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    import webapp
+
+    session = SimpleNamespace(state={"pending_approval": {"step": "product_approval"}}, approval_decision=None,
+                              approval_event=threading.Event(), session_id="s1")
+    monkeypatch.setattr(webapp.session_manager, "resolve", lambda **k: session)
+    body = {"decision": "rejected", **({"reject_reasons": reasons} if reasons is not None else {})}
+    assert TestClient(webapp.app).post("/api/pipeline/approve", json=body).status_code == 200
+    assert session.approval_decision == expected and session.approval_event.is_set()
+
+
+def test_an_older_database_gains_the_reason_column(radar_dir, monkeypatch):
+    with sqlite3.connect(radar_dir / "radar_history.db") as conn:
+        conn.execute("CREATE TABLE score_decisions (id TEXT PRIMARY KEY, cluster_id TEXT, decision TEXT)")
+    monkeypatch.setattr(rh, "_migrated", set())
+    with rh.connect() as conn:
+        assert "reason" in {row[1] for row in conn.execute("PRAGMA table_info(score_decisions)")}
+
+
 def test_unknown_ids_and_decisions_are_ignored(radar_dir):
     assert sc.record_decisions({}) == 0
     assert sc.record_decisions({"": "approved", "x": "liked"}) == 0

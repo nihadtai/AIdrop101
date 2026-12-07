@@ -140,6 +140,17 @@ def test_a_product_seen_only_in_posts_costs_nothing_and_is_not_offered(world):
     assert r["quality_reasons"] == ["satış qiyməti tapılmadı"]  # so Agent 1 does not offer it
 
 
+def test_social_proof_moves_a_product_up_without_changing_its_score(world):
+    ids = world["ids"]
+    out = ws.score_clusters([ids["Manual Vegetable Chopper"], ids["Linen Shower Curtain"]], now=NOW)
+    chopper, curtain = out[ids["Manual Vegetable Chopper"]], out[ids["Linen Shower Curtain"]]
+    assert chopper["social_proof"] and not curtain["social_proof"]
+    plain = ws.final_score(chopper["pillars"], ws.load_scoring_config())
+    assert chopper["final"] == plain["final"]  # the score shown stays the pillars' own
+    assert chopper["rank_key"] == round(plain["rank_key"] + ws.DEFAULTS["final"]["social_proof_bonus"], 1)
+    assert curtain["rank_key"] == ws.final_score(curtain["pillars"], ws.load_scoring_config())["rank_key"]
+
+
 def test_brand_gate_spares_discovered_stores_and_products_seen_elsewhere(world):
     ids = world["ids"]
     out = ws.score_clusters([ids["Linen Shower Curtain"], ids["Electric Lint Remover"], ids["Bamboo Bath Mat"]], now=NOW)
