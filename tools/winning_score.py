@@ -114,6 +114,11 @@ DEFAULTS: Dict[str, Any] = {
         "min_cost_share": 0.02,
         "ttl_hours": 168,
         "parallel_runs": 3,               # image searches of one batch run side by side
+        # Gemini reads the listings' titles: only those that are the product count (no key: all count)
+        "verify": True,
+        "verify_model": "gemini-3.5-flash-lite",
+        "verify_batch": 15,               # searches per Gemini call
+        "min_verified_matches": 2,        # listings that are the product and agree on a price
         # landed cost (3PL agent, China freight, YunExpress line, duty): config/economics.json
     },
     "saturation": {
@@ -426,8 +431,13 @@ def _meta_ad_velocity(items: List[List[Dict[str, Any]]], now: datetime, cfg: Dic
     return {
         "score": sum(parts.values()), "parts": parts, "partial": not repeated, "latest_at": latest["_at"],
         "stale_hours": float(cfg["meta_stale_hours"]),
-        "evidence": _ev("meta_ad", ", ".join(facts), best.get("url") or "", best.get("observed_at") or ""),
+        "evidence": _ev("meta_ad", ", ".join(facts), _ad_url(best), best.get("observed_at") or ""),
     }
+
+
+def _ad_url(row: Dict[str, Any]) -> str:
+    """A ``meta_ad`` observation's ad in the Ad Library; its product page when the ad is not known."""
+    return meta_ads_library.ad_link(row.get("item_key") or "") or row.get("url") or ""
 
 
 SOCIAL_SOURCES = ("tiktok_video", "instagram_post")
@@ -595,10 +605,15 @@ def ads_pillar(
     Ads on Facebook and Instagram. ``check`` = the Meta Ad Library check of the keyword
     (``meta_ads_library.get_ad_checks``): ads that run for weeks are ads that pay, several
     advertisers mean a market, new ads mean it is still being scaled. Without a check the
-    cluster's own ``meta_ad`` observations (Meta discovery) stand in, as a partial result.
+    cluster's own ``meta_ad`` observations (Meta discovery) stand in, as a partial result; so do
+    they when the keyword check found no ad, since the product's own ad was seen.
     """
     now = now or datetime.now(timezone.utc)
-    if check is not None:
+    latest = [
+        r for r in _latest_value(observations, "meta_ad", "observed_at").values()
+        if (at := radar_common.parse_iso(r["observed_at"])) and now - at <= timedelta(days=14)
+    ]
+    if check is not None and (int(check.get("active_ads") or 0) or not latest):
         active, advertisers = int(check.get("active_ads") or 0), int(check.get("advertisers") or 0)
         long_running, new = int(check.get("long_running") or 0), int(check.get("new_ads") or 0)
         parts = _ads_score(long_running, advertisers, active, new, cfg) if active else {}
@@ -622,10 +637,6 @@ def ads_pillar(
                      "top_advertisers": check.get("top_advertisers") or []},
         )
 
-    latest = [
-        r for r in _latest_value(observations, "meta_ad", "observed_at").values()
-        if (at := radar_common.parse_iso(r["observed_at"])) and now - at <= timedelta(days=14)
-    ]
     if not latest:
         return PillarResult(details={"note": "Reklam yoxlanılmayıb"})
     ages = {
@@ -643,7 +654,7 @@ def ads_pillar(
     best = max(latest, key=lambda r: int(r.get("views") or 0))
     return PillarResult(
         score=round(sum(parts.values()), 1), available=True, partial=True,
-        evidence=[_ev("meta_ad", text, best.get("url") or "", best.get("observed_at") or "")],
+        evidence=[_ev("meta_ad", text, _ad_url(best), best.get("observed_at") or "")],
         details={"parts": {k: round(v, 1) for k, v in parts.items()}, "active_ads": sum(ads.values()),
                  "advertisers": len(stores), "long_running": long_running, "new_ads": new},
     )
@@ -701,8 +712,11 @@ def _market_price(retail: Optional[Dict[str, Any]]) -> tuple:
 
 
 def _matches_text(supplier: Dict[str, Any]) -> str:
-    """"5 oxşar şəklin" or, when some matches disagreed on the price, "8 nəticədən qiyməti uyğun 5 şəklin"."""
+    """"5 oxşar şəklin" or, when some matches disagreed on the price, "8 nəticədən qiyməti uyğun 5 şəklin";
+    for checked listings "8 nəticədən eyni məhsul olan 3 elanın"."""
     matches, results = supplier.get("matches"), supplier.get("results")
+    if supplier.get("verified"):
+        return f"{results} nəticədən eyni məhsul olan {matches} elanın"
     if results and results > matches:
         return f"{results} nəticədən qiyməti uyğun {matches} şəklin"
     return f"{matches} oxşar şəklin"
@@ -1054,10 +1068,24 @@ def evaluate_clusters(
     found_1688 = _search_1688(
         {cid: d["image_1688"] for cid, d in costs.items() if d["image_1688"]}, cfg_1688, fetch_1688
     )
+    # only the listings Gemini reads as the product count; checked with the paid lookups, else cached
+    titles = {c["cluster_id"]: c["title"] for c in clusters}
+    keys = {cid: (costs[cid]["image_1688"], f["fetched_at"], titles[cid]) for cid, f in found_1688.items() if f}
+    verify = bool(keys) and source_1688.can_verify(cfg_1688)
+    verdicts: Dict[tuple, List[int]] = {}
+    if verify and fetch_1688:
+        verdicts = source_1688.verify_matches(
+            [{"image": k[0], "fetched_at": k[1], "title": k[2], "candidates": found_1688[cid]["candidates"]}
+             for cid, k in keys.items()], cfg_1688,
+        )
+    elif verify:
+        verdicts = source_1688.cached_verdicts(list(keys.values()))
+    unchecked = {cid for cid, k in keys.items() if verify and k not in verdicts}
     for cid, found in found_1688.items():
-        if found:
+        if found and cid not in unchecked:
             d = costs[cid]
-            d["supplier"] = source_1688.estimate_supplier(found, d["retail"]["price"], cfg_1688, market)
+            matches = verdicts.get(keys[cid]) if verify else None
+            d["supplier"] = source_1688.estimate_supplier(found, d["retail"]["price"], cfg_1688, market, matches)
             d["fetched_at"] = found["fetched_at"] if d["supplier"] else d["fetched_at"]
     margins = {
         cid: margin_pillar(d["retail"], d["supplier"], margin_cfg, d["fetched_at"], min_retail=floor)
@@ -1113,8 +1141,8 @@ def evaluate_clusters(
         )
 
         unfetched: List[str] = []
-        if d["image_1688"] and found_1688.get(cid) is None:
-            unfetched.append("1688")
+        if d["image_1688"] and (found_1688.get(cid) is None or cid in unchecked):
+            unfetched.append("1688")  # not searched, or its listings not checked yet
         if term in trend_unknown:
             unfetched.append("trend")
         if term.strip().lower() in ads_unknown:

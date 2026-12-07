@@ -365,7 +365,7 @@ def test_market_country_picks_trend_geo_and_1688_corridor(radar_dir, monkeypatch
     geos, corridors = [], []
     _stub_1688(monkeypatch, geos=geos)
     estimate = s1688.estimate_supplier
-    monkeypatch.setattr(s1688, "estimate_supplier", lambda q, r, c, country="US": corridors.append(country) or estimate(q, r, c, country))
+    monkeypatch.setattr(s1688, "estimate_supplier", lambda q, r, c, country="US", matches=None: corridors.append(country) or estimate(q, r, c, country, matches))
 
     out = ws.evaluate_clusters([chopper], fetch_trends=True, fetch_1688=True, now=NOW, country="UK")
     assert geos == ["GB"] and corridors == ["GB"]  # UI code UK = ISO GB
@@ -498,6 +498,73 @@ def test_1688_estimate_uses_the_agreeing_matches_and_says_so(monkeypatch):
     assert supplier["price_cny"] == 21 and supplier["matches"] == 3 and supplier["results"] == 5
     m = ws.margin_pillar({"price": 39.0, "source": "amazon_estimate"}, supplier, CFG["margin"])
     assert "5 nəticədən qiyməti uyğun 3 şəklin medianı ¥21" in m.evidence[1]["value"]
+
+
+def test_1688_estimate_from_the_listings_that_are_the_product(monkeypatch):
+    # the TikTok scrolling remote of 2026-12-07: laser pointers and a diffuser agreed on a price
+    monkeypatch.setattr(s1688, "_fx_cny_per_usd", lambda: 7.0)
+    quote = {"candidates": [s1688._candidate(m) for m in _block([248, 12.9, 12, 65, 24.6, 35, 78, 25])["results"]]}
+    assert s1688.estimate_supplier(quote, 39.0, CFG["source_1688"])["price_cny"] == 24.6  # unchecked: look-alikes count
+    assert s1688.estimate_supplier(quote, 39.0, CFG["source_1688"], matches=[]) is None  # none is the product
+    assert s1688.estimate_supplier(quote, 39.0, CFG["source_1688"], matches=[4]) is None  # one is not enough
+
+    supplier = s1688.estimate_supplier(quote, 39.0, CFG["source_1688"], matches=[7, 2, 99])
+    assert supplier["verified"] and supplier["matches"] == 2 and supplier["results"] == 8
+    assert supplier["price_cny"] == 18.5 and supplier["pid"] == "2"  # the link: the closest look of the two
+    m = ws.margin_pillar({"price": 39.0, "source": "amazon_estimate"}, supplier, CFG["margin"])
+    assert "8 nəticədən eyni məhsul olan 2 elanın medianı ¥18.5" in m.evidence[1]["value"]
+
+
+def test_1688_listings_are_checked_once_per_search(radar_dir):
+    asked = []
+
+    def llm(prompt, system, schema):
+        asked.append(prompt)
+        return '{"products": [{"id": "0", "matches": [1, 2, 9]}]}'  # 9: no such listing; id 1 not answered
+
+    cands = [s1688._candidate(m) for m in _block([10, 11, 12])["results"]]
+    items = [{"image": "https://img/a.jpg", "fetched_at": "t1", "title": "Garlic Press", "candidates": cands},
+             {"image": "https://img/b.jpg", "fetched_at": "t1", "title": "Egg Slicer", "candidates": cands},
+             {"image": "https://img/c.jpg", "fetched_at": "t1", "title": "Empty", "candidates": []}]
+    got = s1688.verify_matches(items, CFG["source_1688"], llm=llm)
+    assert got == {("https://img/a.jpg", "t1", "Garlic Press"): [1, 2], ("https://img/c.jpg", "t1", "Empty"): []}
+    assert "Garlic Press" in asked[0] and "1: ¥11 切菜器" in asked[0]
+
+    again = s1688.verify_matches(items[:1], CFG["source_1688"], llm=llm)
+    assert again == {("https://img/a.jpg", "t1", "Garlic Press"): [1, 2]} and len(asked) == 1  # cached
+    s1688.verify_matches([{**items[0], "fetched_at": "t2"}], CFG["source_1688"], llm=llm)
+    assert len(asked) == 2  # a new search has other listings: asked again
+
+    def broken(prompt, system, schema):
+        raise RuntimeError("503")
+
+    assert s1688.verify_matches([items[1]], CFG["source_1688"], llm=broken) == {}  # unchecked, raises nothing
+
+
+def test_agent1_checks_cached_listings_with_its_lookups(radar_dir, monkeypatch):
+    rows = [_amazon(7, 25, price=26.0, image="https://img/c.jpg"), _amazon(0, 8, price=26.0, image="https://img/c.jpg")]
+    rh.add_observations(rows)
+    pc.update_clusters()
+    with rh.connect() as conn:
+        cid = conn.execute("SELECT cluster_id FROM clusters").fetchone()[0]
+    calls = {"trends": [], "1688": []}
+    _stub_1688(monkeypatch, calls)
+    s1688.search_by_image("https://img/c.jpg", CFG["source_1688"], fetch=True)  # cached before the check existed
+    monkeypatch.setattr(s1688, "can_verify", lambda cfg: True)
+    asked = []
+    monkeypatch.setattr(s1688, "_default_llm", lambda model: lambda p, s, sc: asked.append(p) or
+                        '{"products": [{"id": "0", "matches": [0, 1]}]}')
+
+    local = ws.evaluate_clusters([cid], now=NOW)[cid]
+    assert not asked and "1688" in local["unfetched"]  # no Gemini without lookups: still to check
+    assert local["pillars"]["margin"].details["missing"] == "supplier"
+
+    fresh = ws.evaluate_clusters([cid], fetch_1688=True, now=NOW)[cid]
+    assert len(asked) == 1 and calls["1688"] == [["https://img/c.jpg"]]  # no second image search
+    margin = fresh["pillars"]["margin"]
+    assert margin.available and "1688" not in fresh["unfetched"]
+    assert "3 nəticədən eyni məhsul olan 2 elanın medianı ¥17.5" in margin.evidence[1]["value"]
+    assert ws.evaluate_clusters([cid], now=NOW)[cid]["pillars"]["margin"].available and len(asked) == 1
 
 
 @pytest.mark.parametrize("items", [[{"foo": 1}], [{"type": "imageResult", "status": "RISK_CONTROL"}]])

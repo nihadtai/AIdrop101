@@ -616,6 +616,9 @@
       "enabled": true,
       "actor": "crawleast~1688-image-search-scraper",
       "max_results": 8,
+      "verify": true,
+      "min_verified_matches": 2,
+      "_verify_comment": "Gemini reads the 1688 listings' titles against the product: only the listings that are the product count (image search often returns look-alikes only). Without a Gemini key every listing counts.",
       "_comment": "Landed cost (3PL agent fee, China freight, YunExpress line, duty) comes from config/economics.json, shared with Agent 2."
     },
     "saturation": {

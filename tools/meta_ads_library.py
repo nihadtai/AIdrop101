@@ -237,6 +237,51 @@ def product_category(title: str, searched: str) -> str:
     return max(votes.items(), key=lambda kv: kv[1])[0]
 
 
+# ──────────────────────────── AD LINKS ───────────────────────────────────────
+# A ``meta_ad`` observation is keyed by the product page it advertises; its card links to the ad
+# itself in the Ad Library. A category snapshot keeps only its last search's ads, so the links
+# are kept apart (``data/radar/meta_ad_links/all.json``), product page -> oldest ad's page.
+
+_LINKS_NAMESPACE, _LINKS_KEY = "meta_ad_links", "all"
+_LINKS_CACHE: Dict[str, Any] = {"stamp": None, "links": {}}
+_LINKS_LOCK = threading.Lock()  # not _LOCK: the discovery holds that one while it records
+
+
+def _ad_page(ad: Dict[str, Any]) -> str:
+    return str(ad.get("library_url") or "") or f"https://www.facebook.com/ads/library/?id={ad['ad_id']}"
+
+
+def remember_ad_links(ads: List[Dict[str, Any]]) -> int:
+    """Keep the Ad Library page of every advertised product (its longest-running ad); returns how
+    many products are new. Raises nothing."""
+    store = radar_common.SnapshotStore(_LINKS_NAMESPACE)
+    try:
+        with _LINKS_LOCK:
+            links = (store.load(_LINKS_KEY) or {}).get("links") or {}
+            before = len(links)
+            for ad in sorted((a for a in ads if a.get("handle") and a.get("ad_id")), key=lambda a: a.get("started") or "9999"):
+                links.setdefault(f"https://{ad['domain']}/products/{ad['handle']}", _ad_page(ad))
+            if len(links) != before:
+                store.save(_LINKS_KEY, {"links": links})
+            return len(links) - before
+    except Exception as err:
+        logger.warning(f"Ad links not kept: {err}")
+        return 0
+
+
+def ad_link(product_url: str) -> str:
+    """The Ad Library page of the ad behind an advertised product page, or ""."""
+    path = radar_common.SnapshotStore(_LINKS_NAMESPACE)._path(_LINKS_KEY)
+    try:
+        stamp = (str(path), path.stat().st_mtime_ns)
+    except OSError:
+        return ""
+    if stamp != _LINKS_CACHE["stamp"]:
+        data = radar_common.SnapshotStore(_LINKS_NAMESPACE).load(_LINKS_KEY) or {}
+        _LINKS_CACHE.update(stamp=stamp, links=data.get("links") or {})
+    return _LINKS_CACHE["links"].get(product_url, "")
+
+
 def group_products(ads: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     """Ads landing on a product page, merged per ``https://<domain>/products/<handle>``."""
     groups: Dict[str, Dict[str, Any]] = {}
@@ -360,6 +405,7 @@ def _record_products(
     """Read the advertised products from their stores and record them as ``meta_ad`` observations
     at ``observed_at`` (the time of the paid search). Raises nothing."""
     products = group_products([a for a in ads if shopify_store_validator.is_candidate_domain(a["domain"])])
+    remember_ad_links(ads)
     reader = ProductReader(http, pages)
     observations = []
     for url, g in products.items():

@@ -130,6 +130,29 @@ def test_discover_records_products_and_offers_the_advertisers(meta):
     assert [c["domain"] for c in meta["candidates"]][:2] == ["instagram.com", "livowish.com"]
 
 
+def test_an_advertised_product_links_to_its_ad_not_its_store(meta):
+    # the PhoneCaddy of 2026-12-07: "Meta" opened the store, the keyword search found no ad
+    import tools.winning_score as ws
+
+    mal.discover("kitchen", http=_Http(PRODUCTS), now=NOW)
+    url = "https://livowish.com/products/portable-mini-food-chopper"
+    assert mal.ad_link(url) == "https://www.facebook.com/ads/library/?id=1866561477329058"
+    assert mal.ad_link("https://other.com/products/x") == ""
+    with rh.connect() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM observations WHERE item_key = ?", (url,))]
+
+    velocity = ws.velocity_pillar(rows, {}, False, ws.DEFAULTS["velocity"], NOW)
+    assert ws.source_badges({"velocity": velocity})[0]["url"] == mal.ad_link(url)
+    ads = ws.ads_pillar({"active_ads": 0, "url": "https://search"}, rows, ws.DEFAULTS["ads"], NOW)
+    assert ads.available and ads.partial and ads.evidence[0]["url"] == mal.ad_link(url)  # its own ad counts
+
+    # kept after the next search replaced the category's ads
+    meta["rows"] = []
+    mal.discover("kitchen", http=_Http(PRODUCTS), now=NOW + timedelta(hours=169))
+    assert rc.SnapshotStore("meta_ads").load("kitchen")["last_ads"] == []
+    assert mal.ad_link(url) == "https://www.facebook.com/ads/library/?id=1866561477329058"
+
+
 def test_discover_waits_for_the_ttl_and_rotates_the_queries(meta):
     mal.discover("kitchen", http=_Http(PRODUCTS), now=NOW)
     assert mal.discover("kitchen", now=NOW + timedelta(hours=10)) == {"ran": False, "reason": "fresh", "category": "kitchen"}

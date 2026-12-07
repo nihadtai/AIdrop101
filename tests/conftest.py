@@ -1,4 +1,4 @@
-"""Shared test guards: no test may reach Gemini through the dropship-fit screen."""
+"""Shared test guards: no test may reach Gemini through the dropship-fit screen or the 1688 listing check."""
 
 from __future__ import annotations
 
@@ -22,3 +22,9 @@ def no_screen_llm(monkeypatch):
 
     monkeypatch.setattr(ps, "_default_llm", refuse)
     monkeypatch.setattr(ps, "is_available", lambda: False)  # as without a key: cached answers only
+
+    # the same for the check of 1688 listings: as without a key, every listing counts
+    import tools.source_1688 as s1688
+
+    monkeypatch.setattr(s1688, "_default_llm", refuse)
+    monkeypatch.setattr(s1688, "can_verify", lambda cfg: False)

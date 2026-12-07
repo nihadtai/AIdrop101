@@ -62,9 +62,14 @@ function SourceBadges({ badges }: { badges: any[] }) {
   );
 }
 
-// The "Meta" badge of the ad check already opens the Ad Library search: no second link to it.
+// The "Meta" badge already opens the Ad Library (the ad check's search, or the advertised
+// product's own ad): no second link to it.
 function hasAdLibraryBadge(p: any): boolean {
-  return (p.source_badges || []).some((b: any) => b.source === "meta_ads" && /^https?:\/\//i.test(b.url || ""));
+  return (p.source_badges || []).some(
+    (b: any) =>
+      (b.source === "meta_ads" && /^https?:\/\//i.test(b.url || "")) ||
+      (b.source === "meta_ad" && /facebook\.com\/ads\/library/i.test(b.url || "")),
+  );
 }
 
 // Winning score, pillars, margin and evidence links of a radar product (values come from the backend).
